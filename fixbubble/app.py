@@ -1,0 +1,664 @@
+"""FixBubble 主应用：串联热键、终端捕获、本地诊断、AI 兜底、气泡与终端注入。"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+import tkinter as tk
+from typing import Any
+
+from . import __version__
+from .ai import AIError
+from .ai import analyze as ai_analyze
+from .bubble import BubbleView, BubbleWindow
+from .capture import CaptureResult, capture_terminal, warmup_uia
+from .config import Config
+from .control import ControlThread
+from .injector import execute_in_terminal, finalize_risk
+from .models import RISK_BLOCKED, RISK_CONFIRM, Diagnosis
+from .rules import diagnose
+from .winutil import (
+    enable_dpi_awareness,
+    force_foreground,
+    get_cursor_pos,
+    get_foreground_window,
+    get_window_info,
+    is_admin,
+    is_window,
+    set_clipboard_text,
+)
+
+
+def setup_logger(cfg: Config) -> logging.Logger:
+    logger = logging.getLogger("fixbubble")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    logger.propagate = False
+    path = cfg.resolved_log_file()
+    handler: logging.Handler
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(path, encoding="utf-8")
+    except OSError:
+        handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+    logger.addHandler(handler)
+    return logger
+
+
+class FixBubbleApp:
+    def __init__(self, config: Config, logger: logging.Logger | None = None, tray_enabled: bool = True) -> None:
+        self.cfg = config
+        self.log = logger or setup_logger(config)
+        self.tray_enabled = tray_enabled
+
+        self.events: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        self.root: tk.Tk | None = None
+        self.bubble: BubbleWindow | None = None
+        self.control: ControlThread | None = None
+        self._tray_icon = None
+
+        self.session_id = 0
+        self.target_hwnd = 0
+        self.capture_result: CaptureResult | None = None
+        self.diagnosis: Diagnosis | None = None
+        self.phase = "idle"  # idle / loading / ai_loading / result / not_found / notice / executing
+        self.confirm_armed = False
+        self.last_total_ms = 0.0
+        self._anchor = (0, 0)
+        self._last_trigger_ts = 0.0
+        self._last_key_ts = 0.0
+        self._auto_hide_job: str | None = None
+        self._flash_job: str | None = None
+        self._flash_text = ""
+        self._flash_until = 0.0
+
+    # ------------------------------------------------------------------ 启动 / 退出
+    def run(self) -> None:
+        enable_dpi_awareness()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.title("FixBubble")
+        self.bubble = BubbleWindow(
+            self.root,
+            on_enter=lambda: self._handle_key("enter"),
+            on_escape=lambda: self._handle_key("escape"),
+            on_copy=self._copy_command,
+        )
+        self.control = ControlThread(
+            hotkey=self.cfg.hotkey,
+            quit_hotkey=self.cfg.quit_hotkey,
+            on_trigger=lambda: self.events.put(("trigger",)),
+            on_key=lambda key: self.events.put(("key", key)),
+            on_quit=lambda: self.events.put(("quit",)),
+            logger=lambda msg: self.log.info("control: %s", msg),
+        )
+        self.control.start()
+        if self.control.start_error:
+            self.log.error("控制线程：%s", self.control.start_error)
+            # 气泡里的 Esc 依然可用（钩子已装好），这里给用户一个明确提示
+            self.root.after(150, lambda: self._show_notice("FixBubble 启动提示", self.control.start_error, badge="热键不可用", badge_kind="error"))
+
+        if self.cfg.ai_ready():
+            self.log.info("AI 兜底已启用：%s / %s", self.cfg.ai.base_url, self.cfg.ai.model)
+        else:
+            self.log.info("AI 兜底未启用（纯本地规则模式）")
+
+        threading.Thread(target=warmup_uia, name="fixbubble-warmup", daemon=True).start()
+
+        if self.tray_enabled:
+            self._start_tray()
+
+        self.log.info(
+            "FixBubble %s 启动完成 | 热键=%s 退出热键=%s | 管理员=%s | 日志=%s",
+            __version__,
+            self.cfg.hotkey,
+            self.cfg.quit_hotkey,
+            is_admin(),
+            self.cfg.resolved_log_file(),
+        )
+
+        self.root.after(15, self._pump)
+        try:
+            self.root.mainloop()
+        finally:
+            self._shutdown()
+
+    def quit(self) -> None:
+        self.log.info("收到退出请求")
+        self._cancel_auto_hide()
+        if self.control:
+            self.control.set_key_active(False)
+        if self.bubble:
+            self.bubble.hide()
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        if self.root is not None:
+            try:
+                self.root.quit()
+            except tk.TclError:
+                pass
+
+    def _shutdown(self) -> None:
+        try:
+            if self.control:
+                self.control.set_key_active(False)
+                self.control.stop()
+        except Exception:
+            pass
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        try:
+            if self.bubble:
+                self.bubble.destroy()
+        except Exception:
+            pass
+        try:
+            if self.root is not None:
+                self.root.destroy()
+        except Exception:
+            pass
+
+    def _start_tray(self) -> None:
+        try:
+            from .tray import create_tray
+
+            icon = create_tray(
+                on_trigger=lambda: self.events.put(("tray_trigger",)),
+                on_quit=lambda: self.events.put(("tray_quit",)),
+                tooltip=f"FixBubble · {self.cfg.hotkey} 一键诊断修复",
+            )
+            self._tray_icon = icon
+            threading.Thread(target=icon.run, name="fixbubble-tray", daemon=True).start()
+            self.log.info("系统托盘已启动")
+        except Exception as exc:
+            self.log.info("系统托盘不可用（不影响主功能）：%s", exc)
+
+    # ------------------------------------------------------------------ UI 事件泵
+    def _pump(self) -> None:
+        try:
+            while True:
+                ev = self.events.get_nowait()
+                kind = ev[0]
+                if kind == "trigger" or kind == "tray_trigger":
+                    self.trigger()
+                elif kind == "key":
+                    self._handle_key(ev[1])
+                elif kind == "quit" or kind == "tray_quit":
+                    self.quit()
+                    return
+                elif kind == "capture_done":
+                    self._on_capture_done(ev[1], ev[2])
+                elif kind == "ai_done":
+                    self._on_ai_done(ev[1], ev[2])
+                elif kind == "ai_error":
+                    self._on_ai_error(ev[1], ev[2])
+                elif kind == "exec_done":
+                    self._on_exec_done(ev[1], ev[2])
+        except queue.Empty:
+            pass
+        except Exception as exc:  # 防御：单个事件异常不能拖垮 UI 线程
+            self.log.exception("事件处理异常：%s", exc)
+        if self.root is not None:
+            self.root.after(15, self._pump)
+
+    # ------------------------------------------------------------------ 触发与捕获
+    def trigger(self) -> None:
+        now = time.perf_counter()
+        if now - self._last_trigger_ts < 0.2:
+            return
+        if self.phase == "executing":
+            return
+        self._last_trigger_ts = now
+
+        self.session_id += 1
+        sid = self.session_id
+        self.diagnosis = None
+        self.capture_result = None
+        self.confirm_armed = False
+        self.phase = "loading"
+        self._clear_flash_state()
+
+        fg = get_foreground_window()
+        info = get_window_info(fg)
+        if info.is_own_process and self.target_hwnd and is_window(self.target_hwnd):
+            hwnd = self.target_hwnd
+        else:
+            hwnd = fg
+            self.target_hwnd = hwnd
+
+        mx, my = get_cursor_pos()
+        self._anchor = (mx, my)
+        self.log.info(
+            "trigger sid=%d hwnd=%s class=%s exe=%s own=%s cursor=(%d,%d)",
+            sid, hwnd, info.class_name or "-", info.exe_name or "-", info.is_own_process, mx, my,
+        )
+
+        assert self.control is not None
+        self.control.set_key_active(True)
+        self._show_view(self._loading_view(), focus_fallback=not self.control.hook_installed)
+        self._reset_auto_hide()
+
+        threading.Thread(target=self._capture_worker, args=(sid, hwnd), name=f"fixbubble-capture-{sid}", daemon=True).start()
+
+    def _capture_worker(self, sid: int, hwnd: int) -> None:
+        t0 = time.perf_counter()
+        try:
+            cap = capture_terminal(hwnd, max_lines=self.cfg.capture_lines, allow_clipboard=True)
+        except Exception as exc:  # 捕获线程绝不向外抛
+            cap = CaptureResult(hwnd=hwnd, note=f"捕获异常：{exc}")
+        capture_ms = (time.perf_counter() - t0) * 1000
+        self.events.put(("capture_done", sid, (cap, capture_ms)))
+
+    def _on_capture_done(self, sid: int, payload: tuple[CaptureResult, float]) -> None:
+        if sid != self.session_id:
+            return
+        cap, capture_ms = payload
+        self.capture_result = cap
+        self.log.info(
+            "capture sid=%d source=%s chars=%d took=%.1fms fallback=%s note=%s preview=%r",
+            sid, cap.source or "-", cap.chars, capture_ms, cap.fallback, cap.note or "-", cap.text[-120:],
+        )
+        if not cap.ok:
+            self.phase = "not_found"
+            self._show_view(self._not_found_view(cap), focus_fallback=not self.control.hook_installed)
+            return
+
+        diag = diagnose(cap.text, max_lines=self.cfg.capture_lines)
+        if diag.error_line == "":
+            diag.error_line = cap.error_line
+        if diag.command:
+            diag.risk = finalize_risk(diag.command, diag.risk)
+        self.diagnosis = diag
+        self.last_total_ms = capture_ms + diag.latency_ms
+        self.log.info(
+            "diagnose sid=%d rule=%s matched=%s command=%r risk=%s confidence=%.2f rule_ms=%.2f total_ms=%.1f",
+            sid, diag.rule_id or "-", diag.matched, diag.command, diag.risk, diag.confidence, diag.latency_ms, self.last_total_ms,
+        )
+
+        if diag.matched:
+            self.phase = "result"
+            self.confirm_armed = False
+            self._show_view(self._result_view(), focus_fallback=not self.control.hook_installed)
+        elif self.cfg.ai_ready():
+            self.phase = "ai_loading"
+            self._show_view(self._ai_loading_view(cap, diag), focus_fallback=not self.control.hook_installed)
+            threading.Thread(target=self._ai_worker, args=(sid, cap.text), name=f"fixbubble-ai-{sid}", daemon=True).start()
+        else:
+            self.phase = "not_found"
+            self._show_view(self._not_found_view(cap, diag), focus_fallback=not self.control.hook_installed)
+
+    # ------------------------------------------------------------------ AI 兜底
+    def _ai_worker(self, sid: int, text: str) -> None:
+        try:
+            diag = ai_analyze(text, self.cfg.ai, max_lines=self.cfg.capture_lines)
+            self.events.put(("ai_done", sid, diag))
+        except AIError as exc:
+            self.events.put(("ai_error", sid, str(exc)))
+        except Exception as exc:
+            self.events.put(("ai_error", sid, f"AI 请求异常：{exc}"))
+
+    def _on_ai_done(self, sid: int, diag: Diagnosis) -> None:
+        if sid != self.session_id or self.phase != "ai_loading":
+            return
+        if diag.command:
+            diag.risk = finalize_risk(diag.command, diag.risk)
+            if diag.risk == "safe":
+                diag.risk = RISK_CONFIRM  # AI 生成的命令永远需要二次确认
+        self.diagnosis = diag
+        self.confirm_armed = False
+        self.phase = "result"
+        self.log.info(
+            "ai_done sid=%d rule=%s command=%r risk=%s ai_ms=%.1f",
+            sid, "ai", diag.command, diag.risk, diag.latency_ms,
+        )
+        self._show_view(self._result_view(), focus_fallback=not self.control.hook_installed)
+
+    def _on_ai_error(self, sid: int, message: str) -> None:
+        if sid != self.session_id or self.phase != "ai_loading":
+            return
+        self.log.warning("ai_error sid=%d %s", sid, message)
+        self.phase = "not_found"
+        cap = self.capture_result or CaptureResult()
+        self._show_view(self._not_found_view(cap, self.diagnosis, ai_error=message), focus_fallback=not self.control.hook_installed)
+
+    # ------------------------------------------------------------------ 视图
+    def _show_view(self, view: BubbleView, focus_fallback: bool = False) -> None:
+        assert self.bubble is not None
+        if self.bubble.visible:
+            self.bubble.update(view)
+        else:
+            self.bubble.show(view, self._anchor)
+        if focus_fallback:
+            self.bubble.focus_force()
+
+    def _loading_view(self) -> BubbleView:
+        return BubbleView(
+            title="正在读取终端报错",
+            badge="读取中",
+            badge_kind="pending",
+            hint="Esc 取消",
+            hint_kind="normal",
+            loading=True,
+        )
+
+    def _ai_loading_view(self, cap: CaptureResult, diag: Diagnosis | None) -> BubbleView:
+        last = cap.error_line or (diag.error_line if diag else "")
+        summary = f"最后一行：{last[:150]}" if last else "本地规则库没有命中这条报错，正在请求 AI 分析。"
+        return BubbleView(
+            title="本地规则未命中 · AI 分析中",
+            summary=summary,
+            badge="AI 分析中",
+            badge_kind="ai",
+            hint="Esc 关闭",
+            hint_kind="normal",
+            extra=f"来源：{cap.source_label} · 已读取 {cap.chars} 字符",
+            loading=True,
+        )
+
+    def _result_view(self) -> BubbleView:
+        diag = self.diagnosis
+        if diag is None:
+            return self._loading_view()
+
+        if diag.source == "ai":
+            badge = f"AI 分析 · {diag.latency_ms / 1000:.1f}s"
+            badge_kind = "ai"
+        else:
+            badge = f"本地规则 · {self.last_total_ms:.0f}ms"
+            badge_kind = "rule"
+        if diag.risk == RISK_CONFIRM:
+            badge += " · 需确认"
+            badge_kind = "warn"
+        elif diag.risk == RISK_BLOCKED:
+            badge += " · 已拦截"
+            badge_kind = "error"
+
+        extra_parts: list[str] = []
+        if diag.note:
+            extra_parts.append(diag.note)
+        if diag.matched_text and diag.source == "rule":
+            extra_parts.append(f"命中：{diag.matched_text[:110]}")
+        cap = self.capture_result
+        if cap is not None:
+            if cap.fallback:
+                extra_parts.append("来源：剪贴板兜底")
+            elif cap.source and diag.source == "ai":
+                extra_parts.append(f"来源：{cap.source_label}")
+        extra = " · ".join(extra_parts)
+        if len(extra) > 220:
+            extra = extra[:217] + "..."
+
+        flash = ""
+        if self._flash_text and time.perf_counter() < self._flash_until:
+            flash = self._flash_text
+
+        if flash:
+            hint, hint_kind = flash, "normal"
+        elif not diag.command:
+            hint, hint_kind = "Esc 关闭", "normal"
+        elif diag.risk == RISK_BLOCKED:
+            hint = "该命令风险过高，已禁止自动执行 · 点击复制 · Esc 关闭"
+            hint_kind = "error"
+        elif diag.risk == RISK_CONFIRM:
+            if self.confirm_armed:
+                hint, hint_kind = "再次按 Enter 立即执行 · Esc 取消", "warn"
+            elif diag.source == "ai":
+                hint, hint_kind = "AI 生成的命令 · 再按一次 Enter 确认执行 · Esc 取消", "warn"
+            else:
+                hint, hint_kind = "该命令有一定风险 · 再按一次 Enter 确认执行 · Esc 取消", "warn"
+        else:
+            hint, hint_kind = "Enter 执行 · Esc 关闭 · 点击复制", "normal"
+
+        return BubbleView(
+            title=diag.title,
+            summary=diag.summary,
+            command=diag.command,
+            badge=badge,
+            badge_kind=badge_kind,
+            hint=hint,
+            hint_kind=hint_kind,
+            extra=extra,
+            loading=False,
+        )
+
+    def _not_found_view(self, cap: CaptureResult, diag: Diagnosis | None = None, ai_error: str = "") -> BubbleView:
+        if not cap.ok:
+            title = "没有读到终端报错"
+            badge, badge_kind = "读取失败", "error"
+            summary = cap.note or "未能读取当前窗口的终端内容。"
+            summary += " 请把焦点切到 Windows Terminal / cmd 里的报错终端；也可以先复制报错文本再按热键（剪贴板兜底）。"
+            extra = ""
+        elif ai_error:
+            title = "本地规则未命中 · AI 分析失败"
+            badge, badge_kind = "AI 失败", "warn"
+            base = diag.summary if (diag and diag.summary and diag.summary != "本地规则库未命中。") else "本地规则库未识别这条报错。"
+            summary = f"{base} AI 分析失败：{ai_error}"
+            last = cap.error_line or (diag.error_line if diag else "")
+            extra = f"最后一行：{last[:170]}" if last else ""
+        else:
+            title = "本地规则未命中"
+            badge, badge_kind = "未命中", "warn"
+            base = diag.summary if (diag and diag.summary and diag.summary != "本地规则库未命中。") else ""
+            parts = [base] if base else []
+            if self.cfg.ai_ready():
+                parts.append("本地规则未命中，AI 兜底没有返回可用结果。")
+            else:
+                parts.append("这条报错不在本地规则库中，且 AI 兜底未启用。可在配置文件 ai 段填写 API Key 并设 enabled=true，或手动排查。")
+            summary = " ".join(parts)
+            last = cap.error_line or (diag.error_line if diag else "")
+            extra = f"最后一行：{last[:170]}" if last else ""
+
+        return BubbleView(
+            title=title,
+            summary=summary,
+            command=None,
+            badge=badge,
+            badge_kind=badge_kind,
+            hint="Esc 关闭",
+            hint_kind="normal",
+            extra=extra,
+            loading=False,
+        )
+
+    def _show_notice(self, title: str, summary: str, badge: str = "", badge_kind: str = "info", command: str | None = None, extra: str = "") -> None:
+        if self.control is None:
+            return
+        self.phase = "notice"
+        self.diagnosis = None
+        self._anchor = get_cursor_pos()
+        self.control.set_key_active(True)
+        view = BubbleView(
+            title=title,
+            summary=summary,
+            command=command,
+            badge=badge,
+            badge_kind=badge_kind,
+            hint="Esc 关闭",
+            hint_kind="normal",
+            extra=extra,
+            loading=False,
+        )
+        self._show_view(view, focus_fallback=not self.control.hook_installed)
+        self._reset_auto_hide()
+
+    # ------------------------------------------------------------------ 按键处理
+    def _handle_key(self, key: str) -> None:
+        now = time.perf_counter()
+        if now - self._last_key_ts < 0.08:
+            return
+        self._last_key_ts = now
+        if self.bubble is None or not self.bubble.visible:
+            return
+
+        if key == "escape":
+            self.log.info("key escape -> close (phase=%s)", self.phase)
+            self._close_bubble(restore_focus=True)
+        elif key == "enter":
+            self._on_enter()
+
+    def _on_enter(self) -> None:
+        if self.phase in ("loading", "ai_loading", "notice", "not_found", "idle", "executing"):
+            return
+        if self.phase != "result" or self.diagnosis is None or not self.diagnosis.matched:
+            return
+        diag = self.diagnosis
+        if not diag.command:
+            return
+        if diag.risk == RISK_BLOCKED:
+            self._flash("该命令风险过高，已禁止自动执行，请点击气泡复制")
+            self.log.info("enter blocked rule=%s command=%r", diag.rule_id, diag.command)
+            return
+        if diag.risk == RISK_CONFIRM and not self.confirm_armed:
+            self.confirm_armed = True
+            self.log.info("enter -> confirm armed rule=%s risk=%s", diag.rule_id or diag.source, diag.risk)
+            self._show_view(self._result_view())
+            self._reset_auto_hide()
+            return
+
+        self.log.info(
+            "enter -> execute sid=%d source=%s rule=%s risk=%s command=%r",
+            self.session_id, diag.source, diag.rule_id or "-", diag.risk, diag.command,
+        )
+        self._execute_current()
+
+    def _execute_current(self) -> None:
+        if self.diagnosis is None or not self.diagnosis.command:
+            return
+        sid = self.session_id
+        cmd = self.diagnosis.command
+        hwnd = self.target_hwnd
+        self.phase = "executing"
+        self._cancel_auto_hide()
+        if self.control:
+            self.control.set_key_active(False)  # 关键：先关钩子，否则会吞掉我们自己注入的 Enter
+        if self.bubble:
+            self.bubble.hide()
+        threading.Thread(target=self._exec_worker, args=(sid, hwnd, cmd), name="fixbubble-exec", daemon=True).start()
+
+    def _exec_worker(self, sid: int, hwnd: int, cmd: str) -> None:
+        try:
+            res = execute_in_terminal(hwnd, cmd)
+        except Exception as exc:
+            from .injector import ExecResult
+
+            res = ExecResult(False, "none", f"注入异常：{exc}")
+        self.events.put(("exec_done", sid, (res, cmd)))
+
+    def _on_exec_done(self, sid: int, payload: tuple[Any, str]) -> None:
+        res, cmd = payload
+        self.log.info(
+            "inject sid=%d ok=%s method=%s message=%s command=%r",
+            sid, res.ok, res.method, res.message, cmd,
+        )
+        if sid != self.session_id:
+            return
+        if res.ok:
+            self.phase = "idle"
+            self.diagnosis = None
+            self.capture_result = None
+            self._clear_flash_state()
+            return
+
+        # 失败：气泡重新出现，提示原因（命令已复制到剪贴板由 injector 负责）
+        self.phase = "notice"
+        if self.control and self.bubble:
+            self.control.set_key_active(True)
+            view = BubbleView(
+                title="未能自动输入命令" if res.method == "copied" else "执行失败",
+                summary=res.message,
+                command=cmd,
+                badge="已复制到剪贴板" if res.method == "copied" else "失败",
+                badge_kind="warn" if res.method == "copied" else "error",
+                hint="Esc 关闭",
+                hint_kind="warn",
+                loading=False,
+            )
+            self._show_view(view, focus_fallback=not self.control.hook_installed)
+            self._reset_auto_hide()
+
+    def _copy_command(self) -> None:
+        diag = self.diagnosis
+        if diag is None or not diag.command:
+            self._flash("当前诊断没有可复制的命令")
+            return
+        ok = set_clipboard_text(diag.command)
+        self.log.info("copy command ok=%s command=%r", ok, diag.command)
+        self._flash("已复制命令到剪贴板" if ok else "复制失败：剪贴板被占用，请重试")
+        self._reset_auto_hide()
+
+    # ------------------------------------------------------------------ 关闭 / 自动隐藏 / 闪显
+    def _close_bubble(self, restore_focus: bool = True) -> None:
+        self.phase = "idle"
+        self.confirm_armed = False
+        self._cancel_auto_hide()
+        self._clear_flash_state()
+        if self.control:
+            self.control.set_key_active(False)
+        if self.bubble:
+            self.bubble.hide()
+        self.session_id += 1  # 让还在路上的捕获/AI 结果过期
+        self.diagnosis = None
+        self.capture_result = None
+        if restore_focus and self.target_hwnd and is_window(self.target_hwnd):
+            force_foreground(self.target_hwnd)
+
+    def _reset_auto_hide(self) -> None:
+        self._cancel_auto_hide()
+        if self.root is None:
+            return
+        delay = int(max(2.0, self.cfg.auto_hide_sec) * 1000)
+        self._auto_hide_job = self.root.after(delay, self._auto_hide)
+
+    def _cancel_auto_hide(self) -> None:
+        if self._auto_hide_job is not None and self.root is not None:
+            try:
+                self.root.after_cancel(self._auto_hide_job)
+            except (tk.TclError, ValueError):
+                pass
+        self._auto_hide_job = None
+
+    def _auto_hide(self) -> None:
+        self._auto_hide_job = None
+        if self.bubble and self.bubble.visible:
+            self.log.info("auto hide bubble (phase=%s)", self.phase)
+            self._close_bubble(restore_focus=True)
+
+    def _flash(self, text: str) -> None:
+        self._flash_text = text
+        self._flash_until = time.perf_counter() + 1.6
+        if self.root is None:
+            return
+        if self._flash_job is not None:
+            try:
+                self.root.after_cancel(self._flash_job)
+            except (tk.TclError, ValueError):
+                pass
+        if self.phase == "result":
+            self._show_view(self._result_view())
+        self._flash_job = self.root.after(1700, self._clear_flash)
+
+    def _clear_flash_state(self) -> None:
+        if self._flash_job is not None and self.root is not None:
+            try:
+                self.root.after_cancel(self._flash_job)
+            except (tk.TclError, ValueError):
+                pass
+        self._flash_job = None
+        self._flash_text = ""
+        self._flash_until = 0.0
+
+    def _clear_flash(self) -> None:
+        self._flash_job = None
+        self._flash_text = ""
+        self._flash_until = 0.0
+        if self.phase == "result" and self.bubble and self.bubble.visible:
+            self._show_view(self._result_view())

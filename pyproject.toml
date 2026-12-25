@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fixbubble"
+version = "0.1.0"
+description = "终端报错就地诊断与一键修复的 Windows 悬浮气泡工具"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "uiautomation>=2.0.18",
+    "pystray>=0.19.5",
+    "pillow>=10.0.0",
+]
+
+[project.scripts]
+fixbubble = "fixbubble.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["fixbubble*"]

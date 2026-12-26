@@ -81,6 +81,33 @@ def is_prompt_line(line: str) -> bool:
     return bool(_PROMPT_LINE_RE.match((line or "").strip()))
 
 
+# 比 ERROR_HINT_RE 更严格：只在新增输出里出现"真正像报错"的结构时才认为出现了新报错，
+# 避免普通输出里恰好带 error / failed 字样（如 "error handling"、"0 failed"）被误判。
+_FRESH_ERROR_PATTERNS = [
+    re.compile(r"Traceback \(most recent call last\)"),
+    re.compile(r"^\s*\[?(?:ERROR|FATAL|CRITICAL)\]?\s*:", re.M),
+    re.compile(r"^\s*(?:error|fatal):\s", re.M | re.IGNORECASE),
+    re.compile(r"^\s*(?:[\w.]+\.)?[A-Z]\w*(?:Error|Exception)\b", re.M),
+    re.compile(r"^\s*(?:Error|Exception)\s*:", re.M),
+    re.compile(
+        r"\b(?:command not found|is not recognized as an internal or external command|"
+        r"No such file or directory|Permission denied|Access is denied)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^\s*(?:npm ERR!|ERR!|error TS\d+|error\[E\d+\]|FAILED\b)", re.M),
+    re.compile(r"^\s*E\s+\w*(?:Error|Exception)\b", re.M),
+    re.compile(r"\bpanicked at\b|^\s*thread '.*' panicked", re.M),
+]
+
+
+def looks_like_fresh_error(text: str) -> bool:
+    """判断"命令新增输出"里是否出现了真正像报错的信号（用于 fresh_after_exec / followup）。"""
+    if not text or not text.strip():
+        return False
+    cleaned = strip_ansi(text)
+    return any(p.search(cleaned) for p in _FRESH_ERROR_PATTERNS)
+
+
 # ---------------------------------------------------------------------------
 # 模块名 → PyPI 包名映射（只收录常见、确定无误的对应关系）
 # ---------------------------------------------------------------------------

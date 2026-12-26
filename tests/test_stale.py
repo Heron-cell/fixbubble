@@ -1,19 +1,22 @@
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from fixbubble.models import Diagnosis
-from fixbubble.rules import is_prompt_line
+from fixbubble.rules import is_prompt_line, looks_like_fresh_error
 from fixbubble.stale import (
     HandledStore,
     check_stale,
     diagnosis_from_record,
-    error_in_lines,
+    error_in_hashes,
     find_overlap,
     handled_store_path,
+    hash_line,
     is_echo_line,
     make_handled,
+    snapshot_hashes,
     snapshot_lines,
     strip_noise_lines,
 )
@@ -47,6 +50,9 @@ def _diag(error_line="ModuleNotFoundError: No module named 'qrcode'", matched_te
 class OverlapTests(unittest.TestCase):
     def test_snapshot_lines_drops_blank_and_rstrips(self):
         self.assertEqual(snapshot_lines("a  \r\n\r\n b\t\n\n"), ["a", " b"])
+
+    def test_snapshot_hashes_match_hash_line(self):
+        self.assertEqual(snapshot_hashes("A\nB\n"), [hash_line("A"), hash_line("B")])
 
     def test_unsaturated_append(self):
         old = ["A", "B", "P"]
@@ -89,10 +95,20 @@ class CheckStaleTests(unittest.TestCase):
 
     def test_make_handled_fields(self):
         self.assertEqual(self.record.hwnd, 100)
-        self.assertEqual(len(self.record.lines), 7)
+        self.assertEqual(len(self.record.line_hashes), 7)
         self.assertEqual(self.record.rule_id, "py_module_missing")
-        self.assertEqual(self.record.error_line, "ModuleNotFoundError: No module named 'qrcode'")
+        self.assertEqual(self.record.error_hash, hash_line("ModuleNotFoundError: No module named 'qrcode'"))
         self.assertEqual(self.record.command, "python -m pip install qrcode")
+        self.assertTrue(self.record.completed)
+        self.assertFalse(self.record.had_error)
+
+    def test_make_handled_flags(self):
+        record = make_handled(
+            100, "\n".join(OLD_LINES), "cmd", _diag(), window_title="PowerShell", completed=False, had_error=True
+        )
+        self.assertEqual(record.window_title, "PowerShell")
+        self.assertFalse(record.completed)
+        self.assertTrue(record.had_error)
 
     def test_stale_after_pip_success(self):
         new_text = "\n".join(
@@ -156,8 +172,9 @@ class CheckStaleTests(unittest.TestCase):
         self.assertFalse(check.record_gone)
         self.assertTrue(check.is_stale)  # 旧报错仍在重叠区
         self.assertIn("No module named 'tabulate'", check.appended_text)
-        self.assertTrue(error_in_lines(self.record, snapshot_lines(new_text)[:6]))
-        self.assertFalse(error_in_lines(self.record, snapshot_lines(new_text)[6:]))
+        new_hashes = snapshot_hashes(new_text)
+        self.assertTrue(error_in_hashes(self.record, new_hashes[:6]))
+        self.assertFalse(error_in_hashes(self.record, new_hashes[6:]))
 
     def test_ai_record_uses_error_line(self):
         diag = Diagnosis(
@@ -194,11 +211,59 @@ class CheckStaleTests(unittest.TestCase):
         self.assertIn("fixbubble_ai_ok", check.appended_text)
         self.assertNotIn("RuntimeError", check.appended_text)
 
-    def test_matched_text_fallback(self):
-        record = make_handled(400, "A\nB\nC", "cmd", _diag(error_line="", matched_text="No module named 'qrcode'"))
-        record.error_line = ""
-        self.assertTrue(error_in_lines(record, ["A", "B", "ModuleNotFoundError: No module named 'qrcode'"]))
-        self.assertFalse(error_in_lines(record, ["A", "B", "C"]))
+    def test_error_hash_fallback_to_last_meaningful_line(self):
+        # diag 没给 error_line 时退回快照最后一条有意义行（"C"）作为特征行
+        record = make_handled(400, "A\nB\nC", "cmd", _diag(error_line="", matched_text=""))
+        self.assertEqual(record.error_hash, hash_line("C"))
+        self.assertTrue(error_in_hashes(record, [hash_line("A"), hash_line("C")]))
+        self.assertFalse(error_in_hashes(record, [hash_line("A"), hash_line("B")]))
+
+    def test_error_hash_ignores_surrounding_whitespace(self):
+        record = make_handled(400, "A\n  ModuleNotFoundError: x  \nPS C:\\>", "cmd", _diag(error_line="ModuleNotFoundError: x"))
+        self.assertTrue(error_in_hashes(record, snapshot_hashes("A\nModuleNotFoundError: x\nPS C:\\>")))
+
+    def test_completed_and_had_error_persisted(self):
+        record = make_handled(100, "\n".join(OLD_LINES), "cmd", _diag(), completed=False, had_error=True)
+        self.assertFalse(record.to_dict()["completed"])
+        self.assertTrue(record.to_dict()["had_error"])
+        restored = type(record).from_dict(record.to_dict())
+        self.assertIsNotNone(restored)
+        self.assertFalse(restored.completed)
+        self.assertTrue(restored.had_error)
+
+
+class FreshErrorDetectionTests(unittest.TestCase):
+    def test_real_error_signals_detected(self):
+        cases = [
+            "Traceback (most recent call last):\n  File \"x.py\"\nValueError: bad",
+            "ERROR: Could not find a version that satisfies the requirement nope",
+            "error: invalid syntax",
+            "ModuleNotFoundError: No module named 'tabulate'",
+            "Error: something went wrong",
+            "'ls' is not recognized as an internal or external command",
+            "bash: foo: command not found",
+            "npm ERR! code ENOENT",
+            "FAILED tests/test_x.py::test_y",
+            "E   AssertionError: boom",
+            "thread 'main' panicked at 'index out of bounds'",
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertTrue(looks_like_fresh_error(text))
+
+    def test_plain_text_with_error_word_not_flagged(self):
+        cases = [
+            "This script handles error gracefully",
+            "0 errors, 0 failed tests",
+            "all checks passed without any error",
+            "downloading error_handler.py ...",
+            "INFO: user error rate is normal",
+            "",
+            "   \n  ",
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertFalse(looks_like_fresh_error(text))
 
 
 class NoiseLineTests(unittest.TestCase):
@@ -240,9 +305,7 @@ class NoiseLineTests(unittest.TestCase):
         )
         cleaned = strip_noise_lines(appended, "python -m pip install nope-nope")
         self.assertEqual(cleaned, "ERROR: Could not find a version that satisfies the requirement nope-nope")
-        from fixbubble.rules import looks_like_error
-
-        self.assertTrue(looks_like_error(cleaned))
+        self.assertTrue(looks_like_fresh_error(cleaned))
         # 噪声里带 error 字样但清理后没有真正输出时，不应被当成新报错
         noisy_only = "PS C:\\error_logs> python -m pip install qrcode\nPS C:\\error_logs>"
         self.assertEqual(strip_noise_lines(noisy_only, "python -m pip install qrcode"), "")
@@ -287,7 +350,7 @@ class HandledStoreTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _rec(self, hwnd=100, command="cmd-a", line="ModuleNotFoundError: No module named 'a'", ts=1.0, risk="safe", source="rule"):
+    def _rec(self, hwnd=100, command="cmd-a", line="ModuleNotFoundError: No module named 'a'", ts=1.0, risk="safe", source="rule", title=""):
         diag = Diagnosis(
             matched=True,
             source=source,
@@ -300,7 +363,7 @@ class HandledStoreTests(unittest.TestCase):
             error_line=line,
             matched_text=line,
         )
-        return make_handled(hwnd, f"Trace\n{line}\nPS C:\\>", command, diag, ts=ts)
+        return make_handled(hwnd, f"Trace\n{line}\nPS C:\\>", command, diag, ts=ts, window_title=title)
 
     def test_add_order_and_dedup(self):
         store = HandledStore(self.path)
@@ -314,6 +377,14 @@ class HandledStoreTests(unittest.TestCase):
         self.assertEqual(recs[0].command, "cmd-b")
         self.assertEqual(recs[1].command, "cmd-a")
         self.assertEqual(len(store), 2)
+
+    def test_default_limits_raised(self):
+        store = HandledStore(self.path)
+        self.assertGreaterEqual(store.per_hwnd, 10)
+        self.assertGreaterEqual(store.max_windows, 32)
+        for i in range(15):
+            store.add(self._rec(command=f"cmd-{i}", line=f"ModuleNotFoundError: No module named 'm{i}'", ts=float(i)))
+        self.assertEqual(len(store.for_hwnd(100)), store.per_hwnd)
 
     def test_per_hwnd_limit_keeps_newest(self):
         store = HandledStore(self.path, per_hwnd=3)
@@ -333,7 +404,7 @@ class HandledStoreTests(unittest.TestCase):
 
     def test_save_and_load_roundtrip(self):
         store = HandledStore(self.path)
-        rec = self._rec(ts=123.5, risk="confirm")
+        rec = self._rec(ts=123.5, risk="confirm", title="Windows PowerShell")
         store.add(rec)
         self.assertTrue(store.save())
         self.assertTrue(self.path.exists())
@@ -341,13 +412,26 @@ class HandledStoreTests(unittest.TestCase):
         self.assertEqual(other.load(), 1)
         got = other.for_hwnd(100)[0]
         self.assertEqual(got.command, rec.command)
-        self.assertEqual(got.lines, rec.lines)
+        self.assertEqual(got.line_hashes, rec.line_hashes)
+        self.assertEqual(got.error_hash, rec.error_hash)
+        self.assertEqual(got.window_title, "Windows PowerShell")
         self.assertEqual(got.risk, "confirm")
         self.assertEqual(got.title, rec.title)
         self.assertEqual(got.summary, rec.summary)
         self.assertEqual(got.ts, 123.5)
         new_text = "Trace\nModuleNotFoundError: No module named 'a'\nPS C:\\>\npython -m pip install a\nPS C:\\>"
         self.assertTrue(check_stale(got, new_text).is_stale)
+
+    def test_saved_json_does_not_contain_raw_terminal_text(self):
+        store = HandledStore(self.path)
+        store.add(self._rec(command="python -m pip install a", line="ModuleNotFoundError: No module named 'secret_project'"))
+        self.assertTrue(store.save())
+        raw = self.path.read_text(encoding="utf-8")
+        self.assertNotIn("secret_project", raw)
+        self.assertNotIn("ModuleNotFoundError", raw)
+        self.assertNotIn("PS C:", raw)
+        self.assertIn("python -m pip install a", raw)
+        self.assertIn(hash_line("ModuleNotFoundError: No module named 'secret_project'"), raw)
 
     def test_load_missing_or_corrupt_returns_zero(self):
         store = HandledStore(self.path)
@@ -357,25 +441,52 @@ class HandledStoreTests(unittest.TestCase):
         self.assertEqual(store.load(), 0)
         self.path.write_text('{"version": 999, "records": []}', encoding="utf-8")
         self.assertEqual(store.load(), 0)
+        # 旧版 v1（明文 lines）不再被当作有效记录
+        self.path.write_text('{"version": 1, "records": [{"hwnd": 1, "lines": ["x"], "command": "c"}]}', encoding="utf-8")
+        self.assertEqual(store.load(), 0)
 
     def test_load_skips_invalid_records(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        import json
-
         payload = {
-            "version": 1,
+            "version": 2,
             "records": [
-                {"hwnd": 0, "lines": ["x"], "command": "c"},
-                {"hwnd": 10, "lines": [], "command": "c"},
-                {"hwnd": "bad", "lines": ["x"], "command": "c"},
+                {"hwnd": 0, "line_hashes": ["x"], "command": "c"},
+                {"hwnd": 10, "line_hashes": [], "command": "c"},
+                {"hwnd": "bad", "line_hashes": ["x"], "command": "c"},
+                {"hwnd": 10, "line_hashes": ["x"], "command": ""},
                 "garbage",
-                {"hwnd": 11, "lines": ["Trace", "Err"], "command": "echo ok", "error_line": "Err", "ts": 5},
+                {"hwnd": 11, "line_hashes": ["h1", "h2"], "command": "echo ok", "error_hash": "h2", "ts": 5},
             ],
         }
         self.path.write_text(json.dumps(payload), encoding="utf-8")
         store = HandledStore(self.path)
         self.assertEqual(store.load(), 1)
         self.assertEqual(store.for_hwnd(11)[0].command, "echo ok")
+        self.assertTrue(store.for_hwnd(11)[0].completed)
+
+    def test_for_window_title_and_rebind(self):
+        store = HandledStore(self.path)
+        rec = self._rec(hwnd=100, ts=1.0, title="Windows PowerShell")
+        store.add(rec)
+        store.add(self._rec(hwnd=200, ts=2.0, title="Other"))
+        self.assertEqual([r.hwnd for r in store.for_window_title("Windows PowerShell")], [100])
+        self.assertEqual(store.for_window_title(""), [])
+        rebound = store.rebind(rec, 555)
+        self.assertEqual(rebound.hwnd, 555)
+        self.assertEqual(store.for_hwnd(100), [])
+        self.assertEqual([r.command for r in store.for_hwnd(555)], ["cmd-a"])
+        self.assertEqual([r.hwnd for r in store.for_window_title("Windows PowerShell")], [555])
+        self.assertEqual(len(store), 2)
+
+    def test_rebind_does_not_create_duplicates(self):
+        store = HandledStore(self.path)
+        rec = self._rec(hwnd=100, ts=1.0, title="Windows PowerShell")
+        same = self._rec(hwnd=555, ts=1.0, title="Windows PowerShell")
+        store.add(rec)
+        store.add(same)
+        store.rebind(rec, 555)
+        self.assertEqual(len(store.for_hwnd(555)), 1)
+        self.assertEqual(len(store), 1)
 
     def test_remove(self):
         store = HandledStore(self.path)

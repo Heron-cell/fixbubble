@@ -148,12 +148,23 @@ class ExecResult:
     message: str = ""
 
 
-def execute_in_terminal(hwnd: int, command: str, *, settle: float = 0.12, clipboard_fallback: bool = True) -> ExecResult:
-    """把命令敲进目标终端并回车执行；失败时回退为复制到剪贴板。"""
+def execute_in_terminal(
+    hwnd: int,
+    command: str,
+    *,
+    payload: str | None = None,
+    settle: float = 0.12,
+    clipboard_fallback: bool = True,
+) -> ExecResult:
+    """把命令敲进目标终端并回车执行；失败时回退为复制到剪贴板。
+
+    payload: 实际输入的文本（用于 PowerShell 退出码探针等包装）；风险校验与剪贴板兜底仍用原命令。
+    """
     try:
         cmd = ensure_single_line(command)
     except CommandRejected as exc:
         return ExecResult(False, "none", str(exc))
+    send_cmd = ensure_single_line(payload) if payload else cmd
 
     info = get_window_info(hwnd)
     if not info.is_terminal:
@@ -173,8 +184,8 @@ def execute_in_terminal(hwnd: int, command: str, *, settle: float = 0.12, clipbo
     if fg != hwnd and not same_process_window(fg, hwnd):
         return _fallback("终端没有获得焦点")
 
-    expected_events = (len(cmd.encode("utf-16-le")) // 2) * 2
-    sent = send_unicode_text(cmd)
+    expected_events = (len(send_cmd.encode("utf-16-le")) // 2) * 2
+    sent = send_unicode_text(send_cmd)
     if sent != expected_events:
         return _fallback(
             f"命令未能完整输入（SendInput {sent}/{expected_events}，可能是权限不一致；若终端以管理员身份运行，请以管理员身份启动 FixBubble）"
@@ -190,3 +201,51 @@ def execute_in_terminal(hwnd: int, command: str, *, settle: float = 0.12, clipbo
         return _fallback("回车键注入失败")
 
     return ExecResult(True, "typed", "已输入并回车执行")
+
+
+# ---------------------------------------------------------------------------
+# PowerShell 退出码探针（用于回执"命令语义上是否成功"）
+# ---------------------------------------------------------------------------
+
+EXIT_PROBE_MARKER = "__FIXBUBBLE_RC__="
+_EXIT_PROBE_SUFFIX = (
+    "; Write-Host ('__FIXBUBBLE_RC__=' + $(if ($?) { 0 } else { 1 }) + '/' + $LASTEXITCODE)"
+)
+_EXIT_PROBE_RE = re.compile(r"__FIXBUBBLE_RC__=(\d)/(\d+|\S*)")
+
+
+def prompted_by_powershell(baseline_text: str) -> bool:
+    """根据执行前快照的最后一条提示符判断当前 shell 是否为 PowerShell（PS ...>）。"""
+    from .rules import is_prompt_line
+    from .stale import snapshot_lines
+
+    for line in reversed(snapshot_lines(baseline_text)):
+        if is_prompt_line(line):
+            return line.strip().startswith("PS ")
+    return False
+
+
+def wrap_with_exit_probe(command: str, baseline_text: str) -> tuple[str, bool]:
+    """PowerShell 环境下给命令追加一行退出码探针；其它 shell 原样返回。
+
+    探针输出格式：__FIXBUBBLE_RC__=<0 表示上一条命令成功，1 表示失败>/<$LASTEXITCODE>
+    """
+    if prompted_by_powershell(baseline_text):
+        return command + _EXIT_PROBE_SUFFIX, True
+    return command, False
+
+
+def parse_exit_probe(text: str) -> tuple[bool | None, int | None]:
+    """从命令新增输出里解析退出码探针，返回 (是否成功, 退出码)；没有探针时返回 (None, None)。"""
+    matches = _EXIT_PROBE_RE.findall(text or "")
+    if not matches:
+        return None, None
+    ok_flag, last_exit = matches[-1]
+    ok = ok_flag == "0"
+    try:
+        last_code = int(last_exit) if last_exit != "" else None
+    except ValueError:
+        last_code = None
+    if ok:
+        return True, 0
+    return False, (last_code if last_code not in (None, 0) else 1)

@@ -11,12 +11,12 @@ FixBubble 是一个 Windows 桌面小工具：读取当前终端最后若干行�
 - **极速**：本地规则平均 0.10ms 判定；Windows Terminal 捕获 + 诊断端到端实测约 47–51ms（含 UIA 文本读取）。
 - **低打扰**：气泡出现在鼠标旁，不抢终端焦点（用低级键盘钩子接收 Enter/Esc），不碰剪贴板（`SendInput` 逐字符输入）。
 - **单实例**：命名互斥量阻止重复启动（第二次启动直接提示并退出，不再互抢热键/托盘）；`--quit` 会退出全部实例并确认进程结束。
-- **旧报错去重（0.1.3 增强）**：按终端窗口记录执行修复命令时的屏幕快照并落盘到 `%LOCALAPPDATA%\FixBubble\handled.json`（每终端最多 10 条、最多 32 个终端，重启可恢复）。修复后再按 `Alt+E`，若只是旧屏幕追加了正常输出，会提示「这条报错已经处理过」而不再重复给命令；此时按 `R` 可按原风险等级重新执行上次命令（`confirm` 仍需再确认）。新增输出里出现新报错时仍按新报错正常诊断（AI 命令同样适用，且不会重复请求 AI）。**落盘只保存行哈希（SHA-256 截断），不保存原始终端文本**，JSON 里仅有哈希、命令与标题等元数据；终端窗口重建导致 hwnd 变化时，可按「窗口标题 + 快照重叠」重新绑定旧记录。
-- **执行后回读校验（0.1.3 增强）**：`Enter` 注入后回读终端，先确认文本出现变化（命令回显），再等命令返回提示符/输出稳定（最长 12 秒）才写入去重记录：
-  - 1.2 秒内屏幕毫无变化（按键未进终端）→ 不写记录；
-  - 12 秒内没回到提示符且只有回显（命令可能仍在静默执行）→ 记录标记 `completed=False`，旧报错气泡会显示「上次命令尚未确认完成」，不再当成已成功；
-  - 新增输出出现真实报错信号 → 记录标记 `had_error=True`，气泡显示「上次修复命令报错了」；同时后台自动弹出下一条修复提示（本地规则优先；本地未命中且已配置 AI 时自动调用 AI 兜底，AI 命令仍强制二次确认）。
-  - 后台观察采用「连续 12 秒无新输出才放弃 + 总时长硬上限 180 秒」，慢命令/长构建仍在输出时会持续等到结束。
+- **旧报错去重（0.1.4 增强）**：按终端窗口记录执行修复命令时的屏幕快照并落盘到 `%LOCALAPPDATA%\FixBubble\handled.json`（每终端最多 10 条、最多 32 个终端，重启可恢复）。修复后再按 `Alt+E`，若只是旧屏幕追加了正常输出，会提示「这条报错已经处理过」而不再重复给命令；此时按 `R` 可按原风险等级重新执行上次命令（`confirm` 仍需再确认）。新增输出里出现新报错时仍按新报错正常诊断（AI 命令同样适用，且不会重复请求 AI）。**记录正文用当前 Windows 用户的 DPAPI 加密后落盘（v3），磁盘上不出现明文命令、标题、摘要或终端文本**（正文内部仍用 SHA-256 行哈希做重叠判定）；终端窗口重建时依次按同 hwnd → 同标题 → 纯内容高重叠（≥60% 且至少 4 行）重绑定旧记录。
+- **执行后回读与后台监控（0.1.4 增强）**：`Enter` 注入后先确认 1.2 秒内出现回显（否则不写记录），随后由**后台监控线程**等待命令结束，不阻塞气泡操作：
+  - 回到提示符才算完成（静默长命令不会被误判完成，也不会提前写记录）；有真实输出且连续稳定 1.2 秒也视为完成；最长等 180 秒，超时记 `outcome=timeout`。
+  - 命令执行期间按 `Alt+E` 会显示「修复命令正在执行中」气泡（不再沉默忽略，也不会重复诊断旧报错）；命令结束该气泡自动收起。
+  - **PowerShell 下自动追加退出码探针**（`; Write-Host ('__FIXBUBBLE_RC__=...')`，终端回显中可见，探针输出行会被过滤），完成后解析退出码：`0` 记 `outcome=success`，非 `0` 记 `outcome=failed` 并在旧报错气泡显示「退出码 N」；非 PowerShell（cmd 等）无退出码，按严格报错信号 + 常见成功输出归类为 `success/failed/completed`。
+  - 完成后若出现新报错：本地规则优先自动弹泡；本地未命中但有严格报错信号且已配置 AI 时，自动调用 AI 兜底弹泡（AI 命令仍强制二次确认）。`pip install` 失败等场景会带着 `exit_code`/`outcome` 落盘并提示下一条修复建议。
 - **本地优先**：内置 64 条本地规则（由 64 条常见报错样例覆盖验证），覆盖 Python/pip、端口、PowerShell、cmd、git、npm/Node、Docker、Go、C++ 等；无网络、无 API Key 也能用。
 - **可选 AI 兜底**：本地未命中时才请求 OpenAI 兼容接口；AI 生成的命令强制二次确认。
 - **安全门禁**：单行校验、控制字符拒绝、命令风险扫描（safe / confirm / blocked）、仅向受支持终端自动输入、危险命令禁止自动执行。
@@ -64,6 +64,7 @@ python -m unittest discover -s tests
 | `Enter` | 执行气泡里的修复命令（安全命令直接执行；需确认命令第一次按只进入确认态，再按一次才执行） |
 | `Esc` | 关闭气泡并把焦点还给原终端 |
 | `R`（仅旧报错气泡） | 还原并重新执行上次命令：`safe` 直接进入结果气泡，`confirm` 仍需再按一次 Enter，`blocked` 仍禁止执行 |
+| `Alt+E`（命令执行中） | 显示「修复命令正在执行中」气泡（含已等待秒数）；命令结束自动收起，失败或有新报错时自动弹下一条修复提示 |
 | 点击气泡 | 复制当前修复命令到剪贴板（1.6 秒提示） |
 | 无操作 30 秒 | 自动隐藏 |
 | `Ctrl+Alt+Q` | 退出 FixBubble |
@@ -91,7 +92,7 @@ python -m unittest discover -s tests
 
 - 支持任何 OpenAI 兼容的 `/chat/completions` 接口（如 DeepSeek、SiliconFlow、OpenRouter）。
 - 不想把 Key 写进文件时用环境变量：`FIXBUBBLE_AI_ENABLED=1`、`FIXBUBBLE_API_KEY`、`FIXBUBBLE_AI_BASE_URL`、`FIXBUBBLE_AI_MODEL`。
-- 其它环境变量：`FIXBUBBLE_CONFIG`（配置文件路径）、`FIXBUBBLE_HOTKEY`、`FIXBUBBLE_LOG_FILE`、`FIXBUBBLE_HANDLED_FILE`（旧报错去重记录 JSON 路径，默认 `%LOCALAPPDATA%\FixBubble\handled.json`）。
+- 其它环境变量：`FIXBUBBLE_CONFIG`（配置文件路径）、`FIXBUBBLE_HOTKEY`、`FIXBUBBLE_LOG_FILE`、`FIXBUBBLE_HANDLED_FILE`（旧报错去重加密记录路径，默认 `%LOCALAPPDATA%\FixBubble\handled.json`，内容为用户 DPAPI 加密的 JSON 信封）。
 - 注意：`Alt+E` 是 Chrome/Edge 的菜单快捷键，FixBubble 注册后会全局占用它；介意的话在配置里改成 `ctrl+alt+e` 等组合。
 
 ## 安全模型
@@ -109,8 +110,8 @@ fixbubble/
   rules.py     本地规则库（64 条规则、多模式与动态 builder）
   samples.py   内置报错样例集与自检统计（64 条）
   capture.py   Windows Terminal（UIA）/ conhost 捕获、剪贴板兜底
-  injector.py  单行校验、风险扫描、Unicode 注入 + Enter
-  stale.py     旧报错去重（行哈希快照重叠判定、提示符/回显行噪声过滤、R 重试还原、HandledStore 哈希落盘与窗口重绑定）
+  injector.py  单行校验、风险扫描、Unicode 注入 + Enter、PowerShell 退出码探针
+  stale.py     旧报错去重（行哈希快照重叠判定、噪声过滤、R 重试还原、DPAPI 加密落盘、窗口重绑定与内容兜底匹配、结果归类）
   ai.py        OpenAI 兼容异步兜底与返回解析
   control.py   全局热键、单实例隐藏窗口、低级键盘钩子
   bubble.py    tkinter 圆角半透明悬浮气泡（DPI 自适应）
@@ -124,7 +125,7 @@ tests/                    单元测试（unittest）
 
 ## 测试与实测数据
 
-- 单元测试：`85 tests OK`（规则、样例、风险扫描、AI 解析与 mock 服务、配置、捕获清洗、旧报错去重、噪声过滤、严格新报错判定、HandledStore 哈希落盘/不保存明文/限额/容错/窗口重绑定、R 重试还原、单实例互斥）
+- 单元测试：`92 tests OK`（规则、样例、风险扫描、AI 解析与 mock 服务、配置、捕获清洗、旧报错去重、噪声过滤、严格新报错判定、退出码探针解析与结果归类、DPAPI 加密落盘/防篡改/不保存明文、HandledStore 限额/容错/窗口重绑定/内容兜底匹配、R 重试还原、单实例互斥）
 - 内置样例自检：`64/64 通过`，单条规则判定平均 `0.10ms`、P50 `0.09ms`、最大 `0.54ms`
 - 真实桌面端到端（Windows 11 / Windows Terminal / PowerShell 7）：
   - 按 `Alt+E` → 捕获 `46.0ms`（UIA）→ 规则 `0.72ms` → 气泡出现，总耗时约 `47ms`
@@ -151,19 +152,24 @@ tests/                    单元测试（unittest）
   - 失败命令识别：`pip install missing_pkg_zzz9` → `verify_completed=True verify_had_error=True` → 自动 `followup sid=9 source=rule rule=pip_no_matching_version ... risk=confirm`
   - 隐私落盘：`logs/handled.e2e.json` 为 `version: 2`，只含 `line_hashes`/`error_hash`/`command` 等，断言不含 `No module named`、`Traceback`、`PS C:` 等原始文本
   - `R` 重试、`fresh_after_exec`、`stale_clear`、AI 场景 stale（mock 请求数保持 1）、`--quit` 清零均回归通过
+- 0.1.4 增强验证（真实桌面，全部 PASS）：
+  - 退出码探针：`pip install wcwidth` → `monitor ... completed=True had_error=False exit_code=0 outcome=success`，记录 `handled saved ... outcome=success`；`pip install missing_pkg_zzz9` → `monitor ... had_error=True exit_code=1 outcome=failed` → 本地 `followup ... source=rule rule=pip_no_matching_version`
+  - AI followup 真实桌面 E2E（mock OpenAI）：AI 返回会失败的命令（stderr 输出 `ZzzFluxError`、退出码 1）→ 两次 Enter 执行 → `monitor ... exit_code=1 outcome=failed` → 自动发起第 2 次 AI 请求 → `followup sid=1 source=ai command='echo fixbubble_ai_followup_ok' risk=confirm` 且气泡自动弹出（请求数 1→2）
+  - 静默长命令（`python -c "import time; time.sleep(7)"`）：注入 1.5 秒后仍无 `handled saved`/`monitor`；执行中按 `Alt+E` → `running sid=3 ... elapsed=2.0s` 气泡出现；7.1 秒结束后 `monitor ... exit_code=0 outcome=success` 才写记录，执行中气泡自动收起
+  - 加密落盘：`handled.e2e.json` 为 `{"version": 3, "protected": "dpapi", "blob": ...}`，不含命令/标题/行哈希/终端文本，同用户重新加载可恢复记录并命中旧报错判定
 
 ## 已知限制与不足
 
 - **终端支持范围有限**：只支持 Windows Terminal（`CASCADIA_HOSTING_WINDOW_CLASS`）和传统 conhost（`ConsoleWindowClass`）。VS Code / Trae / Cursor 集成终端、JetBrains 终端、tmux/mintty、WSL 独立窗口等不支持；没有实现截图 OCR，任意 GUI 程序里的报错读不到。
 - **读的是屏幕文本，不是结构化的"最后 N 行输出"**：依赖 UIA 文本 / 控制台缓冲区；小窗口、进度条、全屏 TUI（vim/htop）或清屏会影响判断；窗口太小时可读行数受实际屏幕限制。
 - **"80% 基础报错"尚未被真实世界数据证明**：64/64 是精选的常见报错模板；真实项目里的长尾错误、框架专属错误、业务逻辑错误大多需要 AI 或人工。信息型规则（语法错误、None 调用、KeyError 等）只能解释，不能一键修复。
-- **旧报错去重仍是启发式**：靠"执行命令时的屏幕快照哈希重叠 + 新增输出"判断。回读校验以「返回提示符 / 输出稳定」判断命令是否结束，并记录新增输出里是否有严格报错信号；但无法证明命令语义上成功（例如命令正常结束却修复了错误对象，或输出完全不像报错）；若 12 秒内没等到提示符会标记 `completed=False` 并在气泡提示「尚未确认完成」，仍需人工判断。新增输出里的"真实报错信号"是严格正则集（traceback、`ERROR:`、异常类名、`command not found`、`npm ERR!`、`FAILED` 等），普通文字里出现 error/failed 不再误判；但自定义业务报错若恰好不符合这些形态，仍可能被当成普通输出忽略，需要手动重新按 `Alt+E` 或看终端。
-- **容量、隐私与自动提示边界**：每个终端最多保留 10 条已处理记录、最多 32 个终端，超出按时间淘汰；落盘为哈希 JSON（`version: 2`），**不保存原始终端屏幕文本**，只保存行/报错特征行的 SHA-256 截断哈希，以及命令、标题、摘要等元数据（命令本身可能含路径/参数，JSON 文件可手动删除；旧版明文 v1 记录会因版本不符被忽略）。终端窗口重建（hwnd 变化）时，仅当窗口标题一致且快照仍与旧记录重叠才会重绑定，改标题或内容已滚走则旧记录失效。执行后的自动 followup 会一直观察到命令结束：连续 12 秒无新输出或总时长超过 180 秒才放弃；本地规则未命中但新增输出有严格报错信号且已配置 AI 时会自动调用 AI 兜底（AI 命令强制 confirm）；未配置 AI 且本地未命中时不会自动弹窗，但气泡/日志不打扰。若注入后 1.2 秒内屏幕完全无变化，去重记录不会写入（下次按热键会重新诊断旧报错）。
+- **退出码语义判定只在 PowerShell 下完整**：PowerShell（`PS ...>` 提示符）会自动追加 `; Write-Host (...)` 退出码探针，能验证退出码 0/非 0；探针会显示在终端回显里（输出行被过滤，不影响原命令风险扫描），若原命令有语法错误导致探针没执行，则退回严格报错/成功输出归类。cmd.exe / bash 等非 PowerShell 环境不追加探针，无法解析退出码，只能按“返回提示符 + 严格报错信号 + 常见成功输出（pip/npm/git 等）”推断为 `success/failed/completed`（可能存在“命令正常结束但实际没修好”的情况，气泡会显示「已完成、未发现新报错」而不是「已验证成功」）。新增输出的严格报错信号是固定正则集（traceback、`ERROR:`、异常类名、`command not found`、`npm ERR!`、`FAILED` 等），不符合形态的自定义业务报错仍会被忽略，需要自行看终端。
+- **容量、隐私与自动提示边界**：每个终端最多保留 10 条已处理记录、最多 32 个终端，超出按时间淘汰；记录文件为 `version: 3` 的 DPAPI 加密信封（绑定当前 Windows 用户，换用户/换机器无法解密，加载结果为 0，旧版 v1/v2 文件会被忽略），**磁盘上不含任何明文命令、标题、摘要、行哈希或终端文本**；但程序日志仍会记录捕获预览（见下条隐私）。终端窗口重建时按「同 hwnd → 同标题 → 纯内容高重叠（≥60% 且 ≥4 行）」重绑定；纯内容兜底可能把另一个终端里几乎一样的旧报错也认成同一条（此时按 `R` 重试或刷新屏幕即可，不会自动执行）。命令执行中按 `Esc` 收起了「执行中」气泡后，若随后失败不会自动弹 followup（记录仍会落盘，下次 `Alt+E` 按 `fresh_after_exec` 诊断）；未配置 AI 且本地未命中时不会自动弹窗。Acrylic/DPAPI 之外的降级路径（非 Windows）会把哈希 JSON 退回明文包裹（本工具仅支持 Windows）。若注入后 1.2 秒内屏幕完全无变化，去重记录不会写入（下次按热键会重新诊断旧报错）；单条命令后台观察硬上限 180 秒，超时记 `outcome=timeout` 并提示「尚未确认完成」。
 - **单实例作用域**：互斥量只在同一 Windows 登录会话内生效（不同用户/RDP 会话各自可运行一个实例）；旧版本残留的无窗口僵尸进程会占住互斥量，需要手动结束 pythonw.exe（0.1.1 已修复 `--quit` 后残留僵尸进程的问题）。
 - **多错误并存时按"优先级 + 最靠后匹配"选取**：同时出现多种报错时，可能命中较早但优先级更高的那一条。
 - **端口占用只给定位命令**：`netstat -ano | findstr :PORT | findstr LISTENING` 需要用户再手动 `taskkill`，没有自动杀进程（避免误杀和 PowerShell/cmd 语法差异）。
-- **命令执行结果识别仍有边界**：Enter 注入后会回读终端、以提示符返回判断命令结束，并对新增输出做本地规则/AI followup；但不解析退出码，也不保证"命令成功"（见上一条）。
-- **AI 通路**：需要自备 OpenAI 兼容 API Key；会把最后 40 行终端文本发给第三方（可能含路径、代码片段、密钥等敏感信息）；真实云端延迟通常 1–5 秒；模型可能幻觉出错误的包名/命令（因此强制二次确认 + 风险扫描）。AI 只做过本地 mock 服务验证，没有用真实商业模型 Key 实测。
+- **命令执行结果判定边界**：Enter 注入后会由后台监控等待命令结束，PowerShell 下解析退出码探针，非 PowerShell 环境只能按提示符返回 + 报错信号/成功输出推断（见上一条）。
+- **AI 通路**：需要自备 OpenAI 兼容 API Key；会把最后 40 行终端文本发给第三方（可能含路径、代码片段、密钥等敏感信息）；真实云端延迟通常 1–5 秒；模型可能幻觉出错误的包名/命令（因此强制二次确认 + 风险扫描）。AI 首发与 AI followup 均已在真实桌面用本地 mock OpenAI 服务端到端验证（请求计数、强制 confirm、自动弹泡），但**没有用真实商业模型 Key 实测**——需要你提供/配置真实 Key 才能验证云端模型的实际返回质量与延迟；另外 AI followup 仅在“本地规则未命中的新报错 + 已配置 AI”时自动触发，默认关闭。
 - **包名映射不完整**：未收录映射的模块按同名包尝试安装；模块名与 PyPI 包名不一致时会装错或失败；常见的本地模块名启发式可能误判。
 - **权限与注入限制**：普通权限的 FixBubble 无法向"以管理员身份运行"的终端注入命令（UIPI），需以管理员身份启动；安全软件可能拦截全局热键/低级键盘钩子/`SendInput`；钩子安装失败时会降级为气泡抢焦点监听按键。
 - **热键冲突**：`Alt+E` 会抢占 Chrome/Edge 的菜单快捷键，也可能与输入法/其他软件冲突；注册失败时只能改配置重启。

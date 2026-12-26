@@ -4,11 +4,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fixbubble.injector import EXIT_PROBE_MARKER, parse_exit_probe, prompted_by_powershell, wrap_with_exit_probe
 from fixbubble.models import Diagnosis
 from fixbubble.rules import is_prompt_line, looks_like_fresh_error
 from fixbubble.stale import (
     HandledStore,
     check_stale,
+    classify_outcome,
     diagnosis_from_record,
     error_in_hashes,
     find_overlap,
@@ -231,6 +233,69 @@ class CheckStaleTests(unittest.TestCase):
         self.assertFalse(restored.completed)
         self.assertTrue(restored.had_error)
 
+    def test_outcome_and_exit_code_persisted(self):
+        record = make_handled(100, "\n".join(OLD_LINES), "cmd", _diag(), exit_code=3, outcome="failed")
+        restored = type(record).from_dict(record.to_dict())
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.exit_code, 3)
+        self.assertEqual(restored.outcome, "failed")
+        # 缺省 outcome 时按旧字段推导
+        legacy = record.to_dict()
+        legacy.pop("outcome")
+        derived = type(record).from_dict(legacy)
+        self.assertEqual(derived.outcome, "failed")
+
+
+class OutcomeAndProbeTests(unittest.TestCase):
+    def test_classify_outcome(self):
+        self.assertEqual(classify_outcome("cmd", "", False, False, None), "timeout")
+        self.assertEqual(classify_outcome("cmd", "", True, False, 0), "success")
+        self.assertEqual(classify_outcome("cmd", "", True, False, 3), "failed")
+        self.assertEqual(classify_outcome("cmd", "ERROR: boom", True, True, None), "failed")
+        self.assertEqual(classify_outcome("cmd", "ERROR: boom", True, True, 0), "failed")
+        self.assertEqual(
+            classify_outcome("python -m pip install x", "Successfully installed x-1.0", True, False, None), "success"
+        )
+        self.assertEqual(classify_outcome("cmd", "normal output", True, False, None), "completed")
+
+    def test_wrap_with_exit_probe_only_for_powershell(self):
+        ps_baseline = "PS C:\\proj> python pipeline.py\nTraceback (most recent call last):\nError: x\nPS C:\\proj>"
+        wrapped, did = wrap_with_exit_probe("python -m pip install wq", ps_baseline)
+        self.assertTrue(did)
+        self.assertTrue(wrapped.startswith("python -m pip install wq; "))
+        self.assertIn(EXIT_PROBE_MARKER, wrapped)
+        self.assertTrue(prompted_by_powershell(ps_baseline))
+        cmd_baseline = "C:\\proj> python pipeline.py\nError: x\nC:\\proj>"
+        self.assertFalse(prompted_by_powershell(cmd_baseline))
+        same, did2 = wrap_with_exit_probe("python -m pip install wq", cmd_baseline)
+        self.assertFalse(did2)
+        self.assertEqual(same, "python -m pip install wq")
+
+    def test_parse_exit_probe(self):
+        self.assertEqual(parse_exit_probe("no probe here"), (None, None))
+        self.assertEqual(parse_exit_probe("output\n__FIXBUBBLE_RC__=0/0\nPS C:\\>"), (True, 0))
+        self.assertEqual(parse_exit_probe("ERROR: no matching\n__FIXBUBBLE_RC__=1/1\nPS C:\\>"), (False, 1))
+        self.assertEqual(parse_exit_probe("__FIXBUBBLE_RC__=1/3\nPS C:\\>"), (False, 3))
+        self.assertEqual(parse_exit_probe("__FIXBUBBLE_RC__=1/\nPS C:\\>"), (False, 1))
+        # 多条探针时取最后一条
+        self.assertEqual(parse_exit_probe("__FIXBUBBLE_RC__=1/2\n__FIXBUBBLE_RC__=0/0\n"), (True, 0))
+
+    def test_wrapped_echo_and_probe_are_stripped(self):
+        cmd = "python -c \"raise ValueError('x')\""
+        wrapped, _ = wrap_with_exit_probe(cmd, "PS C:\\proj>")
+        appended = "\n".join(
+            [
+                f"PS C:\\proj> {wrapped}",
+                "ValueError: x",
+                "__FIXBUBBLE_RC__=1/1",
+                "PS C:\\proj>",
+            ]
+        )
+        self.assertTrue(is_echo_line(f"PS C:\\proj> {wrapped}", cmd))
+        cleaned = strip_noise_lines(appended, cmd)
+        self.assertEqual(cleaned, "ValueError: x")
+        self.assertNotIn(EXIT_PROBE_MARKER, cleaned)
+
 
 class FreshErrorDetectionTests(unittest.TestCase):
     def test_real_error_signals_detected(self):
@@ -422,47 +487,79 @@ class HandledStoreTests(unittest.TestCase):
         new_text = "Trace\nModuleNotFoundError: No module named 'a'\nPS C:\\>\npython -m pip install a\nPS C:\\>"
         self.assertTrue(check_stale(got, new_text).is_stale)
 
-    def test_saved_json_does_not_contain_raw_terminal_text(self):
+    def test_saved_json_is_dpapi_encrypted_without_plaintext(self):
         store = HandledStore(self.path)
         store.add(self._rec(command="python -m pip install a", line="ModuleNotFoundError: No module named 'secret_project'"))
         self.assertTrue(store.save())
         raw = self.path.read_text(encoding="utf-8")
-        self.assertNotIn("secret_project", raw)
-        self.assertNotIn("ModuleNotFoundError", raw)
-        self.assertNotIn("PS C:", raw)
-        self.assertIn("python -m pip install a", raw)
-        self.assertIn(hash_line("ModuleNotFoundError: No module named 'secret_project'"), raw)
+        envelope = json.loads(raw)
+        self.assertEqual(envelope.get("version"), 3)
+        self.assertEqual(envelope.get("protected"), "dpapi")
+        self.assertIn("blob", envelope)
+        for secret in ("secret_project", "ModuleNotFoundError", "PS C:", "python -m pip install a", "缺少模块", "cmd-a"):
+            self.assertNotIn(secret, raw)
+        self.assertNotIn(hash_line("ModuleNotFoundError: No module named 'secret_project'"), raw)
+        # 同一用户仍能正确读回
+        other = HandledStore(self.path)
+        self.assertEqual(other.load(), 1)
+        got = other.for_hwnd(100)[0]
+        self.assertEqual(got.command, "python -m pip install a")
+        self.assertEqual(got.title, "缺少模块 a")
 
-    def test_load_missing_or_corrupt_returns_zero(self):
+    def test_tampered_or_wrong_blob_returns_zero(self):
         store = HandledStore(self.path)
-        self.assertEqual(store.load(), 0)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text("{not json", encoding="utf-8")
-        self.assertEqual(store.load(), 0)
-        self.path.write_text('{"version": 999, "records": []}', encoding="utf-8")
-        self.assertEqual(store.load(), 0)
-        # 旧版 v1（明文 lines）不再被当作有效记录
-        self.path.write_text('{"version": 1, "records": [{"hwnd": 1, "lines": ["x"], "command": "c"}]}', encoding="utf-8")
-        self.assertEqual(store.load(), 0)
+        store.add(self._rec())
+        self.assertTrue(store.save())
+        envelope = json.loads(self.path.read_text(encoding="utf-8"))
+        blob = envelope["blob"]
+        envelope["blob"] = blob[:-8] + ("A" * 8 if not blob.endswith("AAAAAAAA") else "B" * 8)
+        self.path.write_text(json.dumps(envelope), encoding="utf-8")
+        self.assertEqual(HandledStore(self.path).load(), 0)
 
     def test_load_skips_invalid_records(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "version": 2,
-            "records": [
-                {"hwnd": 0, "line_hashes": ["x"], "command": "c"},
-                {"hwnd": 10, "line_hashes": [], "command": "c"},
-                {"hwnd": "bad", "line_hashes": ["x"], "command": "c"},
-                {"hwnd": 10, "line_hashes": ["x"], "command": ""},
-                "garbage",
-                {"hwnd": 11, "line_hashes": ["h1", "h2"], "command": "echo ok", "error_hash": "h2", "ts": 5},
-            ],
+            "version": 3,
+            "protected": "none",
+            "payload": {
+                "records": [
+                    {"hwnd": 0, "line_hashes": ["x"], "command": "c"},
+                    {"hwnd": 10, "line_hashes": [], "command": "c"},
+                    {"hwnd": "bad", "line_hashes": ["x"], "command": "c"},
+                    {"hwnd": 10, "line_hashes": ["x"], "command": ""},
+                    "garbage",
+                    {"hwnd": 11, "line_hashes": ["h1", "h2"], "command": "echo ok", "error_hash": "h2", "ts": 5},
+                ]
+            },
         }
         self.path.write_text(json.dumps(payload), encoding="utf-8")
         store = HandledStore(self.path)
         self.assertEqual(store.load(), 1)
         self.assertEqual(store.for_hwnd(11)[0].command, "echo ok")
         self.assertTrue(store.for_hwnd(11)[0].completed)
+
+    def test_old_versions_return_zero(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for text in (
+            '{"version": 1, "records": [{"hwnd": 1, "lines": ["x"], "command": "c"}]}',
+            '{"version": 2, "records": [{"hwnd": 1, "line_hashes": ["x"], "command": "c"}]}',
+            '{"version": 3, "protected": "dpapi", "blob": "not-base64!!!"}',
+            '{"version": 3, "protected": "none", "payload": {"records": "bad"}}',
+        ):
+            self.path.write_text(text, encoding="utf-8")
+            self.assertEqual(HandledStore(self.path).load(), 0)
+
+    def test_find_content_match_across_windows_and_titles(self):
+        store = HandledStore(self.path)
+        rec = self._rec(hwnd=100, ts=1.0, title="旧标题")
+        store.add(rec)
+        new_text = "Trace\nModuleNotFoundError: No module named 'a'\nPS C:\\>\npython -m pip install a\nPS C:\\>"
+        found = store.find_content_match(new_text)
+        self.assertIsNotNone(found)
+        self.assertEqual(found[0].hwnd, 100)
+        self.assertTrue(found[1].is_stale)
+        # 重叠不足（只保留了 3 行以上但新屏幕很短/不匹配）时不应命中
+        self.assertIsNone(store.find_content_match("PS C:\\>\nother output\nPS C:\\>"))
 
     def test_for_window_title_and_rebind(self):
         store = HandledStore(self.path)

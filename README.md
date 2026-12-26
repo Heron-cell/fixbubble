@@ -10,6 +10,8 @@ FixBubble 是一个 Windows 桌面小工具：读取当前终端最后若干行�
 
 - **极速**：本地规则平均 0.10ms 判定；Windows Terminal 捕获 + 诊断端到端实测约 47–51ms（含 UIA 文本读取）。
 - **低打扰**：气泡出现在鼠标旁，不抢终端焦点（用低级键盘钩子接收 Enter/Esc），不碰剪贴板（`SendInput` 逐字符输入）。
+- **单实例**：命名互斥量阻止重复启动（第二次启动直接提示并退出，不再互抢热键/托盘）；`--quit` 会退出全部实例并确认进程结束。
+- **旧报错去重**：按终端窗口记录执行修复命令时的屏幕快照；修复后再按 `Alt+E`，若只是旧屏幕追加了正常输出，会提示「这条报错已经处理过」而不再重复给命令；新增输出里出现新报错时仍按新报错正常诊断（AI 命令同样适用，且不会重复请求 AI）。
 - **本地优先**：内置 64 条本地规则（由 64 条常见报错样例覆盖验证），覆盖 Python/pip、端口、PowerShell、cmd、git、npm/Node、Docker、Go、C++ 等；无网络、无 API Key 也能用。
 - **可选 AI 兜底**：本地未命中时才请求 OpenAI 兼容接口；AI 生成的命令强制二次确认。
 - **安全门禁**：单行校验、控制字符拒绝、命令风险扫描（safe / confirm / blocked）、仅向受支持终端自动输入、危险命令禁止自动执行。
@@ -102,6 +104,7 @@ fixbubble/
   samples.py   内置报错样例集与自检统计（64 条）
   capture.py   Windows Terminal（UIA）/ conhost 捕获、剪贴板兜底
   injector.py  单行校验、风险扫描、Unicode 注入 + Enter
+  stale.py     旧报错去重（执行命令时的屏幕快照 + 重叠/新增输出判定）
   ai.py        OpenAI 兼容异步兜底与返回解析
   control.py   全局热键、单实例隐藏窗口、低级键盘钩子
   bubble.py    tkinter 圆角半透明悬浮气泡（DPI 自适应）
@@ -115,7 +118,7 @@ tests/                    单元测试（unittest）
 
 ## 测试与实测数据
 
-- 单元测试：`40 tests OK`（规则、样例、风险扫描、AI 解析与 mock 服务、配置、捕获清洗）
+- 单元测试：`59 tests OK`（规则、样例、风险扫描、AI 解析与 mock 服务、配置、捕获清洗、旧报错去重、单实例互斥）
 - 内置样例自检：`64/64 通过`，单条规则判定平均 `0.10ms`、P50 `0.09ms`、最大 `0.54ms`
 - 真实桌面端到端（Windows 11 / Windows Terminal / PowerShell 7）：
   - 按 `Alt+E` → 捕获 `46.0ms`（UIA）→ 规则 `0.72ms` → 气泡出现，总耗时约 `47ms`
@@ -123,13 +126,21 @@ tests/                    单元测试（unittest）
   - 再次 `Alt+E` → `Esc` 关闭并还原焦点到终端
   - AI 兜底（本地 mock OpenAI 接口）：本地未命中（0.21ms）→ AI 53ms 返回 `safe` 命令被强制升为 `confirm` → 第一次 Enter 只进入确认态 → 第二次 Enter 才执行 `echo fixbubble_ai_ok`
   - 以上本地规则流程另外用 computer-use 插件做过真实桌面按键验证（PASS）
+- 0.1.1 修复验证（真实桌面，全部 PASS）：
+  - 重复启动第二次：`FixBubble 已在运行（PID …），本次启动已取消。`，后台进程数仍为 1
+  - 修复成功后再次 `Alt+E`：`stale sid=2 ... overlap=17/18`，气泡提示「这条报错已经处理过」，不提供自动执行
+  - 之后运行时产生的新报错：`fresh_after_exec ... command='python -m pip install pyperclip'` 正常诊断，不再回落到旧报错
+  - `Clear-Host` 清屏后：`stale_clear ... reason=snapshot_changed`，旧记录自动失效
+  - AI 兜底命令执行后再次 `Alt+E`：`stale sid=2`，mock 接口请求数保持 1（不再重复请求 AI）
+  - `--quit`：`已退出 1 个 FixBubble 实例。`，控制窗口与 pythonw 进程均清零
 
 ## 已知限制与不足
 
 - **终端支持范围有限**：只支持 Windows Terminal（`CASCADIA_HOSTING_WINDOW_CLASS`）和传统 conhost（`ConsoleWindowClass`）。VS Code / Trae / Cursor 集成终端、JetBrains 终端、tmux/mintty、WSL 独立窗口等不支持；没有实现截图 OCR，任意 GUI 程序里的报错读不到。
 - **读的是屏幕文本，不是结构化的"最后 N 行输出"**：依赖 UIA 文本 / 控制台缓冲区；小窗口、进度条、全屏 TUI（vim/htop）或清屏会影响判断；窗口太小时可读行数受实际屏幕限制。
 - **"80% 基础报错"尚未被真实世界数据证明**：64/64 是精选的常见报错模板；真实项目里的长尾错误、框架专属错误、业务逻辑错误大多需要 AI 或人工。信息型规则（语法错误、None 调用、KeyError 等）只能解释，不能一键修复。
-- **陈旧报错会重复命中**：修复命令执行成功后，旧 traceback 仍留在终端缓冲区里，此时再按 Alt+E 仍会诊断出同一条旧报错，直到重新运行程序刷新屏幕。
+- **旧报错去重是启发式**：靠"执行命令时的屏幕快照 + 新增输出"判断。同一终端只记录最近一次执行的修复；FixBubble 重启后记录清空。如果修复命令静默失败（没有任何输出）或新输出完全不像报错（不含 Error/Failed 等特征词、也不命中规则），仍会提示「已处理过」；反之，新输出里的普通文字若恰好含 error/failed 等词但本地未命中，会被当成新报错交给 AI/未命中提示。
+- **单实例作用域**：互斥量只在同一 Windows 登录会话内生效（不同用户/RDP 会话各自可运行一个实例）；旧版本残留的无窗口僵尸进程会占住互斥量，需要手动结束 pythonw.exe（0.1.1 已修复 `--quit` 后残留僵尸进程的问题）。
 - **多错误并存时按"优先级 + 最靠后匹配"选取**：同时出现多种报错时，可能命中较早但优先级更高的那一条。
 - **端口占用只给定位命令**：`netstat -ano | findstr :PORT | findstr LISTENING` 需要用户再手动 `taskkill`，没有自动杀进程（避免误杀和 PowerShell/cmd 语法差异）。
 - **命令执行结果不回读**：Enter 只负责"输入并回车"，不验证命令是否成功（如包名拼写错误导致 pip 失败，不会自动补救）。

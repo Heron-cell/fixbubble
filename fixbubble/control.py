@@ -128,19 +128,105 @@ kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+ENUMWINDOWS_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.argtypes = [ENUMWINDOWS_PROC, wintypes.LPARAM]
+user32.EnumWindows.restype = wintypes.BOOL
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_ERROR_ALREADY_EXISTS = 183
+INSTANCE_MUTEX_NAME = "Local\\FixBubble.SingleInstance"
+
+
+class SingleInstance:
+    """基于命名互斥量的单实例保护（同一登录会话内生效，进程退出时由系统自动释放）。"""
+
+    def __init__(self, name: str = INSTANCE_MUTEX_NAME) -> None:
+        self.name = name
+        self.last_error = 0
+        self._handle: int | None = None
+
+    @property
+    def held(self) -> bool:
+        return bool(self._handle)
+
+    def acquire(self) -> bool:
+        """尝试成为唯一实例。已有实例在运行时返回 False；互斥量本身创建失败时不阻止启动。"""
+        if self._handle:
+            return True
+        handle = kernel32.CreateMutexW(None, False, self.name)
+        err = ctypes.get_last_error()
+        if not handle:
+            # 极端情况下（权限/资源）互斥量建不起来：退化为无单实例保护，不阻止用户使用
+            self.last_error = err
+            return True
+        if err == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return False
+        self._handle = handle
+        return True
+
+    def release(self) -> None:
+        if self._handle:
+            kernel32.CloseHandle(self._handle)
+            self._handle = None
+
+
+def list_control_windows() -> list[int]:
+    """枚举当前会话里所有 FixBubble 隐藏控制窗口（按 Z 序，可能包含旧版本留下的多实例）。"""
+    hwnds: list[int] = []
+    buf = ctypes.create_unicode_buffer(256)
+
+    def _callback(hwnd, _lparam):
+        try:
+            if user32.GetClassNameW(hwnd, buf, 256) and buf.value == CONTROL_CLASS_NAME:
+                hwnds.append(int(hwnd))
+        except Exception:
+            pass
+        return True
+
+    cb = ENUMWINDOWS_PROC(_callback)
+    user32.EnumWindows(cb, 0)
+    return hwnds
+
+
+def control_instance_pids() -> list[int]:
+    """返回所有 FixBubble 控制窗口所属进程 PID。"""
+    pids: list[int] = []
+    for hwnd in list_control_windows():
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            pids.append(int(pid.value))
+    return pids
 
 
 def find_control_window() -> int:
-    """查找已运行的 FixBubble 实例的隐藏控制窗口。"""
-    return int(user32.FindWindowW(CONTROL_CLASS_NAME, None) or 0)
+    """查找一个已运行的 FixBubble 实例的隐藏控制窗口。"""
+    hwnds = list_control_windows()
+    return hwnds[0] if hwnds else 0
 
 
-def post_control(message: int) -> bool:
-    """向已运行的实例投递控制消息（WM_APP_TRIGGER / WM_APP_QUIT）。"""
-    hwnd = find_control_window()
-    if not hwnd:
-        return False
-    return bool(user32.PostMessageW(hwnd, message, 0, 0))
+def post_control(message: int) -> int:
+    """向已运行的实例投递控制消息，返回成功投递的窗口数。
+
+    - WM_APP_TRIGGER：只发给第一个实例（正常情况下也只会有一个）；
+    - WM_APP_QUIT：发给所有实例（兼容旧版本残留的多实例）。
+    """
+    hwnds = list_control_windows()
+    if not hwnds:
+        return 0
+    targets = hwnds if message == WM_APP_QUIT else hwnds[:1]
+    count = 0
+    for hwnd in targets:
+        if user32.PostMessageW(hwnd, message, 0, 0):
+            count += 1
+    return count
 
 
 def _modifiers_down() -> bool:
@@ -238,6 +324,8 @@ class ControlThread:
                     elif msg.message == WM_APP_TRIGGER:
                         self._on_trigger()
                     elif msg.message == WM_APP_QUIT:
+                        # 必须通知 UI 线程退出；只 break 会留下没有热键/窗口的僵尸进程
+                        self._on_quit()
                         break
                     elif msg.message == WM_QUIT:
                         break

@@ -18,7 +18,8 @@ from .config import Config
 from .control import ControlThread
 from .injector import execute_in_terminal, finalize_risk
 from .models import RISK_BLOCKED, RISK_CONFIRM, Diagnosis
-from .rules import diagnose
+from .rules import diagnose, looks_like_error
+from .stale import HandledRecord, check_stale, make_handled
 from .winutil import (
     enable_dpi_awareness,
     force_foreground,
@@ -64,9 +65,13 @@ class FixBubbleApp:
         self.target_hwnd = 0
         self.capture_result: CaptureResult | None = None
         self.diagnosis: Diagnosis | None = None
-        self.phase = "idle"  # idle / loading / ai_loading / result / not_found / notice / executing
+        self.phase = "idle"  # idle / loading / ai_loading / result / stale / not_found / notice / executing
         self.confirm_armed = False
         self.last_total_ms = 0.0
+        # 旧报错去重：按终端窗口记录最近一次已执行的修复命令及当时的屏幕快照
+        self.stale_record: HandledRecord | None = None
+        self._handled: dict[int, HandledRecord] = {}
+        self._pending_exec: dict[str, Any] | None = None
         self._anchor = (0, 0)
         self._last_trigger_ts = 0.0
         self._last_key_ts = 0.0
@@ -223,6 +228,7 @@ class FixBubbleApp:
         sid = self.session_id
         self.diagnosis = None
         self.capture_result = None
+        self.stale_record = None
         self.confirm_armed = False
         self.phase = "loading"
         self._clear_flash_state()
@@ -284,6 +290,51 @@ class FixBubbleApp:
             sid, diag.rule_id or "-", diag.matched, diag.command, diag.risk, diag.confidence, diag.latency_ms, self.last_total_ms,
         )
 
+        # 旧报错去重：如果这个终端刚执行过修复命令，先判断本次命中是不是执行前的残留旧报错
+        analysis_text = cap.text
+        stale_pair: tuple[Diagnosis, HandledRecord] | None = None
+        handled = self._handled.get(cap.hwnd) if (cap.hwnd and not cap.fallback) else None
+        if handled is not None:
+            check = check_stale(handled, cap.text)
+            if check.record_gone:
+                self._handled.pop(cap.hwnd, None)
+                self.log.info("stale_clear sid=%d hwnd=%s reason=snapshot_changed", sid, cap.hwnd)
+            else:
+                appended = check.appended_text
+                fresh_diag = diagnose(appended, max_lines=self.cfg.capture_lines) if appended.strip() else None
+                if fresh_diag is not None and fresh_diag.matched:
+                    # 修复命令之后出现了新的报错：只按新增输出诊断，不再回落到旧报错
+                    if fresh_diag.command:
+                        fresh_diag.risk = finalize_risk(fresh_diag.command, fresh_diag.risk)
+                    self.log.info(
+                        "fresh_after_exec sid=%d rule=%s command=%r risk=%s override_rule=%s",
+                        sid, fresh_diag.rule_id or "-", fresh_diag.command, fresh_diag.risk, diag.rule_id or "-",
+                    )
+                    diag = fresh_diag
+                    self.diagnosis = diag
+                    self.last_total_ms = capture_ms + diag.latency_ms
+                    analysis_text = appended
+                elif fresh_diag is not None and looks_like_error(appended):
+                    # 新增输出像是报错但本地规则没命中：交给 AI / 未命中提示，同样不再回落到旧报错
+                    self.log.info("fresh_after_exec sid=%d matched=False error_line=%r", sid, fresh_diag.error_line)
+                    diag = fresh_diag
+                    self.diagnosis = diag
+                    self.last_total_ms = capture_ms + diag.latency_ms
+                    analysis_text = appended
+                else:
+                    self.log.info(
+                        "stale sid=%d rule=%s handled_command=%r overlap=%d/%d appended_chars=%d",
+                        sid, diag.rule_id or "-", handled.command, check.overlap, len(handled.lines), len(appended),
+                    )
+                    stale_pair = (diag, handled)
+        if stale_pair is not None:
+            old_diag, record = stale_pair
+            self.stale_record = record
+            self.diagnosis = None
+            self.phase = "stale"
+            self._show_view(self._stale_view(old_diag, record), focus_fallback=not self.control.hook_installed)
+            return
+
         if diag.matched:
             self.phase = "result"
             self.confirm_armed = False
@@ -291,7 +342,7 @@ class FixBubbleApp:
         elif self.cfg.ai_ready():
             self.phase = "ai_loading"
             self._show_view(self._ai_loading_view(cap, diag), focus_fallback=not self.control.hook_installed)
-            threading.Thread(target=self._ai_worker, args=(sid, cap.text), name=f"fixbubble-ai-{sid}", daemon=True).start()
+            threading.Thread(target=self._ai_worker, args=(sid, analysis_text), name=f"fixbubble-ai-{sid}", daemon=True).start()
         else:
             self.phase = "not_found"
             self._show_view(self._not_found_view(cap, diag), focus_fallback=not self.control.hook_installed)
@@ -430,6 +481,31 @@ class FixBubbleApp:
             loading=False,
         )
 
+    def _stale_view(self, diag: Diagnosis | None, handled: HandledRecord) -> BubbleView:
+        """执行过修复命令后再次命中同一段旧报错时的提示（不提供自动执行）。"""
+        summary = (
+            "上次已在此终端执行过修复命令，当前命中的仍是执行前的同一段旧报错。"
+            "如果命令已生效，忽略即可；如果问题仍在，请重新运行你的程序刷新输出后再按 "
+            f"{self.cfg.hotkey}。"
+        )
+        extra_parts = [f"上次执行：{handled.command}"]
+        if diag is not None and diag.title:
+            extra_parts.append(f"原诊断：{diag.title}")
+        extra = " · ".join(extra_parts)
+        if len(extra) > 220:
+            extra = extra[:217] + "..."
+        return BubbleView(
+            title="这条报错已经处理过",
+            summary=summary,
+            command=None,
+            badge="旧报错 · 已处理",
+            badge_kind="info",
+            hint="Esc 关闭",
+            hint_kind="normal",
+            extra=extra,
+            loading=False,
+        )
+
     def _not_found_view(self, cap: CaptureResult, diag: Diagnosis | None = None, ai_error: str = "") -> BubbleView:
         if not cap.ok:
             title = "没有读到终端报错"
@@ -536,6 +612,14 @@ class FixBubbleApp:
         sid = self.session_id
         cmd = self.diagnosis.command
         hwnd = self.target_hwnd
+        # 记下执行前的屏幕快照与诊断，注入成功后写入旧报错去重记录
+        self._pending_exec = {
+            "sid": sid,
+            "hwnd": hwnd,
+            "command": cmd,
+            "snapshot": self.capture_result.text if self.capture_result is not None else "",
+            "diag": self.diagnosis,
+        }
         self.phase = "executing"
         self._cancel_auto_hide()
         if self.control:
@@ -561,7 +645,23 @@ class FixBubbleApp:
         )
         if sid != self.session_id:
             return
+        pending = self._pending_exec
+        self._pending_exec = None
         if res.ok:
+            if pending and pending.get("sid") == sid and pending.get("diag") is not None:
+                record = make_handled(
+                    hwnd=pending["hwnd"],
+                    snapshot_text=pending["snapshot"],
+                    command=pending["command"],
+                    diag=pending["diag"],
+                    ts=time.time(),
+                )
+                if record.lines:
+                    self._remember_handled(record)
+                    self.log.info(
+                        "handled saved hwnd=%s lines=%d rule=%s command=%r",
+                        record.hwnd, len(record.lines), record.rule_id or record.source, record.command,
+                    )
             self.phase = "idle"
             self.diagnosis = None
             self.capture_result = None
@@ -584,6 +684,13 @@ class FixBubbleApp:
             )
             self._show_view(view, focus_fallback=not self.control.hook_installed)
             self._reset_auto_hide()
+
+    def _remember_handled(self, record: HandledRecord) -> None:
+        """保存去重记录，只保留最近 8 个终端窗口。"""
+        self._handled[record.hwnd] = record
+        while len(self._handled) > 8:
+            oldest = min(self._handled.values(), key=lambda r: r.ts)
+            self._handled.pop(oldest.hwnd, None)
 
     def _copy_command(self) -> None:
         diag = self.diagnosis
@@ -608,6 +715,7 @@ class FixBubbleApp:
         self.session_id += 1  # 让还在路上的捕获/AI 结果过期
         self.diagnosis = None
         self.capture_result = None
+        self.stale_record = None
         if restore_focus and self.target_hwnd and is_window(self.target_hwnd):
             force_foreground(self.target_hwnd)
 

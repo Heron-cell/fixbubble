@@ -6,6 +6,7 @@ import argparse
 import json
 import platform
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
@@ -112,10 +113,17 @@ def _cmd_doctor(config_path: str | None) -> int:
             print(f"依赖 {module}: 可用")
         except Exception as exc:
             print(f"依赖 {module}: 不可用（{exc}）")
-    from .control import find_control_window
+    from .control import control_instance_pids, list_control_windows
 
-    hwnd = find_control_window()
-    print(f"运行状态: {'正在运行（hwnd=' + str(hwnd) + '）' if hwnd else '未运行'}")
+    hwnds = list_control_windows()
+    if hwnds:
+        pids = control_instance_pids()
+        pid_text = f"PID {', '.join(str(p) for p in pids)}" if pids else "PID 未知"
+        print(f"运行状态: 正在运行 {len(hwnds)} 个实例（{pid_text}）")
+        if len(hwnds) > 1:
+            print("提示: 存在多个实例，可执行 python -m fixbubble --quit 一次性全部退出")
+    else:
+        print("运行状态: 未运行")
     return 0
 
 
@@ -123,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.trigger or args.quit:
-        from .control import post_control
+        from .control import list_control_windows, post_control
         from .winutil import WM_APP_QUIT, WM_APP_TRIGGER
 
         if args.trigger:
@@ -132,11 +140,20 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             print("没有找到正在运行的 FixBubble。请先运行：python -m fixbubble")
             return 1
-        if post_control(WM_APP_QUIT):
-            print("已请求 FixBubble 退出。")
-            return 0
-        print("没有找到正在运行的 FixBubble。")
-        return 1
+        count = post_control(WM_APP_QUIT)
+        if not count:
+            print("没有找到正在运行的 FixBubble。")
+            return 1
+        deadline = time.monotonic() + 3.0
+        remaining = list_control_windows()
+        while remaining and time.monotonic() < deadline:
+            time.sleep(0.1)
+            remaining = list_control_windows()
+        if remaining:
+            print(f"已向 {count} 个 FixBubble 实例发送退出请求，但仍有 {len(remaining)} 个未响应（可能正在执行命令），请稍后重试或在任务管理器结束 pythonw.exe。")
+            return 1
+        print(f"已退出 {count} 个 FixBubble 实例。")
+        return 0
 
     if args.diagnose is not None:
         return _print_diagnosis(args.diagnose, args.json, args.config)
@@ -152,12 +169,35 @@ def main(argv: list[str] | None = None) -> int:
     if args.doctor:
         return _cmd_doctor(args.config)
 
-    # 默认：启动后台常驻服务
-    cfg = load_config(args.config)
-    if args.log:
-        cfg.log_file = args.log
-    from .app import FixBubbleApp
+    # 默认：启动后台常驻服务（先做单实例检查，避免重复启动互抢热键/托盘）
+    from .control import SingleInstance, control_instance_pids, list_control_windows
 
-    app = FixBubbleApp(cfg, tray_enabled=not args.no_tray)
-    app.run()
+    guard = SingleInstance()
+    if not guard.acquire():
+        pids = control_instance_pids()
+        who = f"（PID {', '.join(str(p) for p in pids)}）" if pids else ""
+        print(f"FixBubble 已在运行{who}，本次启动已取消。")
+        if pids:
+            print("可用 --trigger 让已运行实例立即诊断，或用 --quit 退出已运行实例。")
+        else:
+            print("未发现它的控制窗口，可能上次退出时残留了后台进程，请在任务管理器结束 pythonw.exe 后重试。")
+        return 0
+    if list_control_windows():
+        # 兼容旧版本没有互斥量保护的残留实例：同样不允许重复启动
+        guard.release()
+        pids = control_instance_pids()
+        who = f"（PID {', '.join(str(p) for p in pids)}）" if pids else ""
+        print(f"检测到已有 FixBubble 实例在运行{who}，本次启动已取消。")
+        print("可执行 python -m fixbubble --quit 先退出旧实例，再重新启动。")
+        return 0
+    try:
+        cfg = load_config(args.config)
+        if args.log:
+            cfg.log_file = args.log
+        from .app import FixBubbleApp
+
+        app = FixBubbleApp(cfg, tray_enabled=not args.no_tray)
+        app.run()
+    finally:
+        guard.release()
     return 0

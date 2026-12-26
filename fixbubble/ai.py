@@ -20,6 +20,7 @@ from typing import Any
 from .config import AIConfig
 from .injector import CommandRejected, ensure_single_line, finalize_risk
 from .models import RISK_BLOCKED, RISK_CONFIRM, RISK_SAFE, Diagnosis
+from .privacy import redact_secrets
 from .rules import last_meaningful_line, normalize_text
 
 SYSTEM_PROMPT = """你是终端报错修复助手。用户会给你一段终端最后输出的文本。
@@ -66,10 +67,10 @@ def _extract_json(text: str) -> dict[str, Any]:
     raise AIError("AI 返回的内容不是合法 JSON，无法解析")
 
 
-def build_request(cfg: AIConfig, text: str, max_lines: int = 40) -> tuple[str, dict[str, str], bytes]:
+def build_request(cfg: AIConfig, text: str, max_lines: int = 20) -> tuple[str, dict[str, str], bytes]:
     """构造 HTTP 请求（拆成纯函数方便测试）。"""
     url = cfg.base_url.rstrip("/") + "/chat/completions"
-    cleaned = normalize_text(text, max_lines=max_lines)
+    cleaned = redact_secrets(normalize_text(text, max_lines=max_lines))
     if len(cleaned) > _AI_SNIPPET_LIMIT:
         cleaned = cleaned[-_AI_SNIPPET_LIMIT:]
     payload = {
@@ -84,7 +85,7 @@ def build_request(cfg: AIConfig, text: str, max_lines: int = 40) -> tuple[str, d
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {cfg.api_key}",
-        "User-Agent": "FixBubble/0.1",
+        "User-Agent": "FixBubble/0.1.7",
     }
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return url, headers, body
@@ -141,7 +142,7 @@ def parse_ai_content(content: str, latency_ms: float, clean_text: str = "") -> D
     )
 
 
-def analyze(text: str, cfg: AIConfig, max_lines: int = 40) -> Diagnosis:
+def analyze(text: str, cfg: AIConfig, max_lines: int = 20) -> Diagnosis:
     """同步调用 AI 接口（调用方负责放到后台线程，避免阻塞 UI）。"""
     if not (cfg.enabled and cfg.api_key.strip() and cfg.base_url.strip() and cfg.model.strip()):
         raise AIError("AI 兜底未启用（需要在配置中开启并填写 API Key）")

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -37,8 +38,13 @@ ERROR_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 提示符：普通 PowerShell、venv/conda 前缀（(.venv) PS C:\...>）、cmd、以及 user@host
 _PROMPT_LINE_RE = re.compile(
-    r"^\s*(?:PS\s+[A-Za-z]:\\.*>|[A-Za-z]:\\[^>]*>|[\w.@-]+@[\w.-]+:[^$#]*[$#]|\(.*\)\s*[A-Za-z]:\\.*>)\s*$"
+    r"^\s*(?:"
+    r"(?:\([^)\r\n]{0,64}\)\s*)?PS(?:\s+\S.*)?\s*>"
+    r"|[A-Za-z]:\\[^>]*>"
+    r"|[\w.@-]+@[\w.-]+:[^$#]*[$#]"
+    r")\s*$"
 )
 
 
@@ -46,7 +52,7 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "")
 
 
-def normalize_text(text: str, max_lines: int = 40) -> str:
+def normalize_text(text: str, max_lines: int = 20) -> str:
     """去 ANSI、去行尾空白、去掉末尾空行，并只保留最后 max_lines 行。"""
     cleaned = strip_ansi(text or "").replace("\r\n", "\n").replace("\r", "\n")
     lines = [line.rstrip() for line in cleaned.split("\n")]
@@ -205,6 +211,8 @@ PIP_PACKAGE_MAP: dict[str, str] = {
     "colorama": "colorama",
     "schedule": "schedule",
     "qrcode": "qrcode",
+    "pkg_resources": "setuptools",
+    "setuptools": "setuptools",
     "watchdog": "watchdog",
     "isort": "isort",
     "black": "black",
@@ -239,6 +247,15 @@ _MODULE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 def _pip_install(pkg: str) -> str:
     return f"python -m pip install {pkg}"
+
+
+def _is_stdlib_module(name: str) -> bool:
+    """标准库模块缺失时应修复 Python，而不是 pip install 同名包。"""
+    top = (name or "").split(".")[0]
+    if not top:
+        return False
+    stdlib = getattr(sys, "stdlib_module_names", ())
+    return top in stdlib or name in stdlib
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +350,12 @@ def _build_py_module_missing(m: re.Match[str], text: str) -> Built | None:
         if isinstance(special, tuple):
             return Built(command=special[1], summary=special[0], confidence=0.9)
         return Built(summary=special, confidence=0.85)
+
+    if _is_stdlib_module(module) or _is_stdlib_module(top):
+        return Built(
+            summary=f"“{module}” 是 Python 标准库模块，当前环境找不到它：请修复或重装官方 Python，不要用 pip 安装同名第三方包。",
+            confidence=0.84,
+        )
 
     pkg = PIP_PACKAGE_MAP.get(module) or PIP_PACKAGE_MAP.get(top)
     if pkg is not None:
@@ -477,6 +500,30 @@ def _build_conn_refused(m: re.Match[str], text: str) -> Built:
         command=f"netstat -ano | findstr :{port} | findstr LISTENING",
         confidence=0.8,
         summary=f"连接被拒绝：目标服务没有启动或端口写错。先确认 {port} 端口是否真的在监听。",
+    )
+
+
+def _build_npm_missing_package_json(m: re.Match[str], text: str) -> Built | None:
+    """只有明确指向 package.json 缺失时才建议 npm init，避免其它 ENOENT 误伤。"""
+    if "package.json" not in (text or "").lower():
+        return None
+    return Built(
+        command="npm init -y",
+        risk=RISK_CONFIRM,
+        confidence=0.72,
+        summary="当前目录没有 package.json：先 cd 到前端项目根目录；如果这是新项目，用 npm init -y 生成默认配置。",
+    )
+
+
+def _build_docker_daemon(m: re.Match[str], text: str) -> Built | None:
+    low = (text or "").lower()
+    if "docker" not in low and "docker_engine" not in low:
+        return None
+    return Built(
+        command='Start-Process "C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe"',
+        risk=RISK_CONFIRM,
+        confidence=0.78,
+        summary="Docker 守护进程没有运行：启动 Docker Desktop（已安装的话执行下面的命令），等它就绪后重试。",
     )
 
 
@@ -967,6 +1014,7 @@ RULES: list[Rule] = [
             r"Is the docker daemon running",
         ),
         summary="Docker 守护进程没有运行：启动 Docker Desktop（已安装的话执行下面的命令），等它就绪后重试。",
+        builder=_build_docker_daemon,
         command='Start-Process "C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe"',
         risk=RISK_CONFIRM,
         priority=70,
@@ -1028,6 +1076,7 @@ RULES: list[Rule] = [
         patterns=_p(r"fatal: not a git repository"),
         summary="当前目录不是 Git 仓库：如果这是新项目，初始化它；如果仓库在子目录，请先 cd 到正确目录再执行。",
         command="git init",
+        risk=RISK_CONFIRM,
         priority=66,
         confidence=0.9,
     ),
@@ -1123,6 +1172,7 @@ RULES: list[Rule] = [
             r"ENOENT: no such file or directory, open ['\"][^'\"]*package\.json",
         ),
         summary="当前目录没有 package.json：先 cd 到前端项目根目录；如果这是新项目，用 npm init -y 生成默认配置。",
+        builder=_build_npm_missing_package_json,
         command="npm init -y",
         risk=RISK_CONFIRM,
         priority=64,
@@ -1194,6 +1244,55 @@ RULES: list[Rule] = [
         priority=44,
         confidence=0.75,
     ),
+    Rule(
+        id="py_script_not_found",
+        title="找不到要运行的 Python 文件",
+        patterns=_p(
+            r"can't open file ['\"].+?['\"]: \[Errno 2\] No such file or directory",
+            r"can't open file .+?: \[Errno 2\] No such file or directory",
+        ),
+        summary="当前目录下没有这个 Python 文件：先确认文件名和所在目录，或进入项目目录后再运行。",
+        priority=72,
+        confidence=0.86,
+    ),
+    Rule(
+        id="pip_broken_launcher",
+        title="pip 启动器损坏",
+        patterns=_p(r"Fatal error in launcher: Unable to create process"),
+        summary="pip.exe 启动器失效：改用当前 Python 模块方式调用 pip。",
+        command="python -m pip --version",
+        priority=83,
+        confidence=0.9,
+    ),
+    Rule(
+        id="py_store_stub",
+        title="python 指向了微软商店占位程序",
+        patterns=_p(
+            r"Python was not found; run without arguments to install from the Microsoft Store",
+            r"Python was not found but can be installed from the Microsoft Store",
+        ),
+        summary="当前 python 命令是商店占位程序：改用 py 启动器，或安装官方 Python 并勾选加入 PATH。",
+        command="py --version",
+        priority=85,
+        confidence=0.9,
+    ),
+    Rule(
+        id="ps_legacy_ampersand",
+        title="当前 PowerShell 不支持 &&",
+        patterns=_p(r"The token '&&' is not a valid statement separator"),
+        summary="Windows PowerShell 5.1 不支持 &&：改用分号依次执行，或升级到 PowerShell 7。",
+        priority=70,
+        confidence=0.88,
+    ),
+    Rule(
+        id="npm_missing_script",
+        title="npm 找不到脚本",
+        patterns=_p(r"npm ERR! Missing script: \"?(?P<script>[A-Za-z0-9:_-]+)\"?", r"Missing script: \"(?P<script>[A-Za-z0-9:_-]+)\""),
+        summary="package.json 里没有这个 npm script：先查看已有脚本，再改命令或补上 scripts 字段。",
+        command="npm run",
+        priority=67,
+        confidence=0.84,
+    ),
 ]
 
 
@@ -1262,7 +1361,7 @@ def _build_from_rule(rule: Rule, match: re.Match[str], text: str) -> Diagnosis |
     )
 
 
-def diagnose(text: str, max_lines: int = 40, rules: list[Rule] | None = None) -> Diagnosis:
+def diagnose(text: str, max_lines: int = 20, rules: list[Rule] | None = None) -> Diagnosis:
     """对终端文本做本地规则诊断，返回最可能的根因和修复命令。"""
     t0 = time.perf_counter()
     cleaned = normalize_text(text, max_lines=max_lines)

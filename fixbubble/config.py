@@ -41,7 +41,7 @@ class AIConfig:
 class Config:
     hotkey: str = "alt+e"
     quit_hotkey: str = "ctrl+alt+q"
-    capture_lines: int = 40
+    capture_lines: int = 20
     auto_hide_sec: float = 30.0
     log_file: str = ""
     ai: AIConfig = field(default_factory=AIConfig)
@@ -62,6 +62,24 @@ def _truthy(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _as_bool(value, default: bool = False) -> bool:
+    """把 JSON / 环境变量里的开关转成 bool；字符串 false/0/off 不会被当成 True。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value != 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off", ""}:
+            return False
+        return default
+    if value is None:
+        return default
+    return default
+
+
 def _coerce(raw: dict) -> Config:
     """把任意 JSON 字典容错转换成 Config，未知字段忽略、类型错误回退默认值。"""
     cfg = Config()
@@ -80,7 +98,7 @@ def _coerce(raw: dict) -> Config:
         cfg.log_file = str(_get("log_file", cfg.log_file) or "")
         ai_raw = _get("ai", {}) or {}
         if isinstance(ai_raw, dict):
-            cfg.ai.enabled = bool(ai_raw.get("enabled", cfg.ai.enabled))
+            cfg.ai.enabled = _as_bool(ai_raw.get("enabled", cfg.ai.enabled), cfg.ai.enabled)
             cfg.ai.base_url = str(ai_raw.get("base_url", cfg.ai.base_url) or cfg.ai.base_url)
             cfg.ai.api_key = str(ai_raw.get("api_key", cfg.ai.api_key) or "")
             cfg.ai.model = str(ai_raw.get("model", cfg.ai.model) or cfg.ai.model)

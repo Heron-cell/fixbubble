@@ -56,6 +56,14 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(payload["model"], "m1")
         self.assertIn("No module named", payload["messages"][1]["content"])
 
+    def test_build_request_redacts_secrets(self):
+        cfg = AIConfig(enabled=True, base_url="https://example.com/v1/", api_key="sk-test", model="m1")
+        _url, _headers, body = build_request(cfg, "failed token=super-secret-value\nModuleNotFoundError: x")
+        payload = json.loads(body)
+        content = payload["messages"][1]["content"]
+        self.assertNotIn("super-secret-value", content)
+        self.assertIn("***", content)
+
 
 class _MockHandler(BaseHTTPRequestHandler):
     def do_POST(self):

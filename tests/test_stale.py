@@ -265,11 +265,17 @@ class OutcomeAndProbeTests(unittest.TestCase):
         self.assertTrue(wrapped.startswith("python -m pip install wq; "))
         self.assertIn(EXIT_PROBE_MARKER, wrapped)
         self.assertTrue(prompted_by_powershell(ps_baseline))
+        venv_baseline = "(.venv) PS C:\\proj> python pipeline.py\nError: x\n(.venv) PS C:\\proj>"
+        self.assertTrue(prompted_by_powershell(venv_baseline))
         cmd_baseline = "C:\\proj> python pipeline.py\nError: x\nC:\\proj>"
         self.assertFalse(prompted_by_powershell(cmd_baseline))
-        same, did2 = wrap_with_exit_probe("python -m pip install wq", cmd_baseline)
-        self.assertFalse(did2)
-        self.assertEqual(same, "python -m pip install wq")
+        wrapped_cmd, did2 = wrap_with_exit_probe("python -m pip install wq", cmd_baseline)
+        self.assertTrue(did2)
+        self.assertIn(EXIT_PROBE_MARKER, wrapped_cmd)
+        bash_baseline = "user@host:~/proj$ python pipeline.py\nError: x\nuser@host:~/proj$"
+        wrapped_bash, did3 = wrap_with_exit_probe("python -m pip install wq", bash_baseline)
+        self.assertTrue(did3)
+        self.assertIn("__FIXBUBBLE_RC__=$?/$?", wrapped_bash)
 
     def test_parse_exit_probe(self):
         self.assertEqual(parse_exit_probe("no probe here"), (None, None))

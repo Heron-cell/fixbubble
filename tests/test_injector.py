@@ -86,6 +86,23 @@ class ExecuteFallbackTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.method, "none")
 
+    def test_blocked_command_is_not_typed(self):
+        result = execute_in_terminal(0, "rm -rf /", clipboard_fallback=False)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.method, "none")
+        self.assertIn("禁止", result.message)
+
+    def test_powershell_probe_payload_may_exceed_command_limit(self):
+        from fixbubble.injector import wrap_with_exit_probe
+
+        command = "python -m pip install " + ("a" * 420)
+        wrapped, used = wrap_with_exit_probe(command, "(.venv) PS C:\\proj>")
+        self.assertTrue(used)
+        self.assertGreater(len(wrapped), 512)
+        result = execute_in_terminal(0, command, payload=wrapped, clipboard_fallback=False)
+        self.assertFalse(result.ok)
+        self.assertNotIn("过长", result.message)
+
 
 if __name__ == "__main__":
     unittest.main()

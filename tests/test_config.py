@@ -55,7 +55,18 @@ class ConfigTests(unittest.TestCase):
             path.write_text("{not json", encoding="utf-8")
             cfg = load_config(path)
             self.assertEqual(cfg.hotkey, "alt+e")
-            self.assertEqual(cfg.capture_lines, 40)
+            self.assertEqual(cfg.capture_lines, 20)
+            self.assertFalse(cfg.ai_ready())
+
+    def test_string_false_does_not_enable_ai(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(
+                json.dumps({"ai": {"enabled": "false", "api_key": "k", "base_url": "http://x", "model": "m"}}),
+                encoding="utf-8",
+            )
+            cfg = load_config(path)
+            self.assertFalse(cfg.ai.enabled)
             self.assertFalse(cfg.ai_ready())
 
     def test_write_default(self):

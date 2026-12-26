@@ -37,6 +37,23 @@ TERMINAL_CLASSES = {
     "ConsoleWindowClass": "conhost",
 }
 
+# 可尝试读取集成终端的 IDE。自动输入仍要求焦点确实在终端里。
+IDE_EXECUTABLES = {
+    "cursor.exe": "cursor",
+    "code.exe": "vscode",
+    "code - insiders.exe": "vscode",
+    "trae.exe": "trae",
+    "trae cn.exe": "trae",
+    "windsurf.exe": "windsurf",
+    "vscodium.exe": "vscodium",
+    "pycharm64.exe": "jetbrains",
+    "idea64.exe": "jetbrains",
+    "webstorm64.exe": "jetbrains",
+    "goland64.exe": "jetbrains",
+    "clion64.exe": "jetbrains",
+    "rider64.exe": "jetbrains",
+}
+
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 VK_MENU = 0x12
@@ -313,10 +330,15 @@ class WindowInfo:
     pid: int = 0
     exe: str = ""
     terminal_kind: str = ""  # "windows-terminal" / "conhost" / ""
+    ide_kind: str = ""  # cursor / vscode / trae / ...
 
     @property
     def is_terminal(self) -> bool:
         return bool(self.terminal_kind)
+
+    @property
+    def is_ide(self) -> bool:
+        return bool(self.ide_kind)
 
     @property
     def exe_name(self) -> str:
@@ -371,6 +393,8 @@ def get_window_info(hwnd: int) -> WindowInfo:
     info.pid = int(pid.value)
     info.exe = process_exe(info.pid)
     info.terminal_kind = TERMINAL_CLASSES.get(info.class_name, "")
+    if not info.terminal_kind:
+        info.ide_kind = IDE_EXECUTABLES.get(info.exe_name.lower(), "")
     return info
 
 

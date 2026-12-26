@@ -32,6 +32,8 @@ class CaptureFallbackTests(unittest.TestCase):
         self.assertEqual(SOURCE_LABELS["windows-terminal"], "Windows Terminal")
         self.assertEqual(SOURCE_LABELS["conhost"], "控制台窗口")
         self.assertEqual(SOURCE_LABELS["clipboard"], "剪贴板")
+        self.assertEqual(SOURCE_LABELS["screen-ocr"], "窗口报错区域")
+        self.assertEqual(SOURCE_LABELS["ide-uia"], "IDE 集成终端")
 
 
 if __name__ == "__main__":

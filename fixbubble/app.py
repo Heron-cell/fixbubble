@@ -15,6 +15,8 @@ from .ai import analyze as ai_analyze
 from .bubble import BubbleView, BubbleWindow
 from .capture import CaptureResult, capture_from_window, capture_terminal, warmup_uia
 from .config import Config
+from .context import adapt_diagnosis, extract_failed_command, rerun_diagnosis
+from .privacy import redact_secrets
 from .control import ControlThread
 from .injector import (
     EXIT_PROBE_MARKER,
@@ -307,7 +309,7 @@ class FixBubbleApp:
         self.capture_result = cap
         self.log.info(
             "capture sid=%d source=%s chars=%d took=%.1fms fallback=%s note=%s preview=%r",
-            sid, cap.source or "-", cap.chars, capture_ms, cap.fallback, cap.note or "-", cap.text[-120:],
+            sid, cap.source or "-", cap.chars, capture_ms, cap.fallback, cap.note or "-", redact_secrets(cap.text[-120:]),
         )
         if not cap.ok:
             self.phase = "not_found"
@@ -315,6 +317,7 @@ class FixBubbleApp:
             return
 
         diag = diagnose(cap.text, max_lines=self.cfg.capture_lines)
+        diag = adapt_diagnosis(diag, cap.text)
         if diag.error_line == "":
             diag.error_line = cap.error_line
         if diag.command:
@@ -366,6 +369,8 @@ class FixBubbleApp:
                 # 先剔除提示符行和注入命令回显行，避免路径/命令里的 error/failed 被误判为新报错
                 cleaned = strip_noise_lines(appended, handled.command)
                 fresh_diag = diagnose(cleaned, max_lines=self.cfg.capture_lines) if cleaned.strip() else None
+                if fresh_diag is not None:
+                    fresh_diag = adapt_diagnosis(fresh_diag, cleaned)
                 if fresh_diag is not None and fresh_diag.matched:
                     # 修复命令之后出现了新的报错：只按新增输出诊断，不再回落到旧报错
                     if fresh_diag.command:
@@ -381,7 +386,7 @@ class FixBubbleApp:
                 elif cleaned.strip() and looks_like_fresh_error(cleaned):
                     # 新增输出里出现真正的报错信号但本地规则没命中：交给 AI / 未命中提示，同样不再回落到旧报错
                     if fresh_diag is None:
-                        fresh_diag = diagnose(cleaned, max_lines=self.cfg.capture_lines)
+                        fresh_diag = adapt_diagnosis(diagnose(cleaned, max_lines=self.cfg.capture_lines), cleaned)
                     self.log.info("fresh_after_exec sid=%d matched=False error_line=%r", sid, fresh_diag.error_line)
                     diag = fresh_diag
                     self.diagnosis = diag
@@ -464,7 +469,7 @@ class FixBubbleApp:
 
     def _loading_view(self) -> BubbleView:
         return BubbleView(
-            title="正在读取终端报错",
+            title="正在读取报错",
             badge="读取中",
             badge_kind="pending",
             hint="Esc 取消",
@@ -511,9 +516,9 @@ class FixBubbleApp:
             extra_parts.append(f"命中：{diag.matched_text[:110]}")
         cap = self.capture_result
         if cap is not None:
-            if cap.fallback:
+            if cap.source == "clipboard":
                 extra_parts.append("来源：剪贴板兜底")
-            elif cap.source and diag.source == "ai":
+            elif cap.source in ("screen-ocr", "ide-uia") or (cap.source and diag.source == "ai"):
                 extra_parts.append(f"来源：{cap.source_label}")
         extra = " · ".join(extra_parts)
         if len(extra) > 220:
@@ -538,7 +543,10 @@ class FixBubbleApp:
             else:
                 hint, hint_kind = "该命令有一定风险 · 再按一次 Enter 确认执行 · Esc 取消", "warn"
         else:
-            hint, hint_kind = "Enter 执行 · Esc 关闭 · 点击复制", "normal"
+            if cap is not None and cap.source in ("ide-uia", "screen-ocr"):
+                hint, hint_kind = "先点进集成终端再按 Enter 执行 · Esc 关闭 · 点击复制", "normal"
+            else:
+                hint, hint_kind = "Enter 执行 · Esc 关闭 · 点击复制", "normal"
 
         return BubbleView(
             title=diag.title,
@@ -655,7 +663,7 @@ class FixBubbleApp:
             title = "没有读到终端报错"
             badge, badge_kind = "读取失败", "error"
             summary = cap.note or "未能读取当前窗口的终端内容。"
-            summary += " 请把焦点切到 Windows Terminal / cmd 里的报错终端；也可以先复制报错文本再按热键（剪贴板兜底）。"
+            summary += " 请把焦点切到报错所在的终端或 IDE 窗口；也可以先复制报错文本再按热键（剪贴板兜底）。"
             extra = ""
         elif ai_error:
             title = "本地规则未命中 · AI 分析失败"
@@ -812,7 +820,10 @@ class FixBubbleApp:
     def _wait_echo(self, hwnd: int, baseline: str) -> bool:
         """注入后回读终端：1.2 秒内出现新增文本（命令回显/输出）即认为按键进了终端。"""
         base_lines = snapshot_lines(baseline)
-        deadline = time.perf_counter() + VERIFY_CHANGED_TIMEOUT
+        timeout = VERIFY_CHANGED_TIMEOUT
+        if self.capture_result is not None and self.capture_result.source in ("screen-ocr", "ide-uia"):
+            timeout = 4.0
+        deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
             time.sleep(POLL_SEC)
             cap = capture_from_window(hwnd, max_lines=self.cfg.capture_lines)
@@ -975,7 +986,7 @@ class FixBubbleApp:
         appended = ""
         cap: CaptureResult | None = None
         while time.perf_counter() - start < MONITOR_MAX_SEC:
-            time.sleep(POLL_SEC)
+            time.sleep(0.7 if (cap is not None and cap.source == "screen-ocr") else POLL_SEC)
             try:
                 cap = capture_from_window(hwnd, max_lines=self.cfg.capture_lines)
             except Exception:
@@ -1030,11 +1041,17 @@ class FixBubbleApp:
         self.events.put(("monitor_done", run_id, sid, record, info))
         if not completed or not cleaned.strip() or cap is None:
             return
-        fresh = diagnose(cleaned, max_lines=self.cfg.capture_lines)
+        fresh = adapt_diagnosis(diagnose(cleaned, max_lines=self.cfg.capture_lines), cleaned)
         if fresh.matched and fresh.command:
             fresh.risk = finalize_risk(fresh.command, fresh.risk)
             self.events.put(("followup", sid, cap, fresh))
             return
+        if outcome == "success":
+            rerun = rerun_diagnosis(extract_failed_command(baseline), command)
+            if rerun is not None and rerun.command:
+                rerun.risk = finalize_risk(rerun.command, rerun.risk)
+                self.events.put(("followup", sid, cap, rerun))
+                return
         if looks_like_fresh_error(cleaned) and self.cfg.ai_ready():
             try:
                 ai_diag = ai_analyze(cleaned, self.cfg.ai, max_lines=self.cfg.capture_lines)

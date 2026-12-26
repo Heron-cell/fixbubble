@@ -3,7 +3,8 @@
 安全模型：
 1. 只接受单行、长度受限、不含控制字符的命令；
 2. 对命令内容做独立的风险扫描（blocked / confirm / safe），只能把风险等级"升级"；
-3. 只允许把命令自动输入到受支持的终端窗口（Windows Terminal / cmd 控制台）；
+3. 只允许把命令自动输入到受支持的终端窗口（Windows Terminal / cmd 控制台），
+   或焦点已在集成终端里的 IDE；
 4. 用 KEYEVENTF_UNICODE 逐字符输入，再单独发送 Enter，不覆盖用户剪贴板；
 5. 任一步骤失败都把命令复制到剪贴板并明确告知用户，不留下半截输入。
 """
@@ -26,6 +27,8 @@ from .winutil import (
 )
 
 MAX_COMMAND_LEN = 512
+# PowerShell 退出码探针会追加在原命令后面，长度校验必须给这段包装留出空间
+MAX_PAYLOAD_LEN = MAX_COMMAND_LEN + 160
 
 
 class CommandRejected(ValueError):
@@ -37,7 +40,7 @@ class CommandRejected(ValueError):
 # ---------------------------------------------------------------------------
 
 
-def ensure_single_line(command: str | None) -> str:
+def ensure_single_line(command: str | None, max_len: int = MAX_COMMAND_LEN) -> str:
     """校验并返回可安全注入的单行命令；不合法时抛 CommandRejected。"""
     if command is None:
         raise CommandRejected("没有可执行的命令")
@@ -46,8 +49,8 @@ def ensure_single_line(command: str | None) -> str:
     cmd = command.strip()
     if not cmd:
         raise CommandRejected("命令为空")
-    if len(cmd) > MAX_COMMAND_LEN:
-        raise CommandRejected(f"命令过长（超过 {MAX_COMMAND_LEN} 字符）")
+    if len(cmd) > max_len:
+        raise CommandRejected(f"命令过长（超过 {max_len} 字符）")
     if "\n" in cmd or "\r" in cmd:
         raise CommandRejected("拒绝执行多行命令")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cmd):
@@ -164,13 +167,30 @@ def execute_in_terminal(
         cmd = ensure_single_line(command)
     except CommandRejected as exc:
         return ExecResult(False, "none", str(exc))
-    send_cmd = ensure_single_line(payload) if payload else cmd
+    if scan_command_risk(cmd) == RISK_BLOCKED:
+        return ExecResult(False, "none", "该命令风险过高，已禁止自动执行")
+    if payload:
+        try:
+            send_cmd = ensure_single_line(payload, max_len=MAX_PAYLOAD_LEN)
+        except CommandRejected as exc:
+            return ExecResult(False, "none", str(exc))
+        if send_cmd != cmd and not send_cmd.startswith(cmd):
+            return ExecResult(False, "none", "注入内容与待执行命令不一致")
+    else:
+        send_cmd = cmd
 
     info = get_window_info(hwnd)
-    if not info.is_terminal:
+    ide_ready = False
+    if info.is_ide:
+        from .capture import focus_ide_terminal, ide_terminal_focused
+
+        ide_ready = ide_terminal_focused() or focus_ide_terminal(hwnd)
+    if not info.is_terminal and not ide_ready:
         if clipboard_fallback and set_clipboard_text(cmd):
+            if info.is_ide:
+                return ExecResult(False, "copied", "集成终端没有获得焦点，命令已复制到剪贴板。请先点进终端再粘贴执行")
             return ExecResult(False, "copied", "目标窗口不是受支持的终端，命令已复制到剪贴板")
-        return ExecResult(False, "none", "目标窗口不是受支持的终端")
+        return ExecResult(False, "none", "目标窗口不是可注入的终端")
 
     def _fallback(reason: str) -> ExecResult:
         if clipboard_fallback and set_clipboard_text(cmd):
@@ -214,24 +234,45 @@ _EXIT_PROBE_SUFFIX = (
 _EXIT_PROBE_RE = re.compile(r"__FIXBUBBLE_RC__=(\d)/(\d+|\S*)")
 
 
+def detect_shell(baseline_text: str) -> str:
+    """根据执行前快照判断 shell：powershell / cmd / bash / unknown。"""
+    from .context import parse_shell_context
+
+    return parse_shell_context(baseline_text).shell
+
+
 def prompted_by_powershell(baseline_text: str) -> bool:
-    """根据执行前快照的最后一条提示符判断当前 shell 是否为 PowerShell（PS ...>）。"""
+    """根据执行前快照的最后一条提示符判断当前 shell 是否为 PowerShell（含 venv/conda 前缀）。"""
     from .rules import is_prompt_line
     from .stale import snapshot_lines
 
     for line in reversed(snapshot_lines(baseline_text)):
-        if is_prompt_line(line):
-            return line.strip().startswith("PS ")
+        if not is_prompt_line(line):
+            continue
+        text = line.strip()
+        if text.startswith("("):
+            close = text.find(")")
+            if close != -1:
+                text = text[close + 1 :].strip()
+        return text == "PS>" or text.startswith("PS ") or text.startswith("PS>")
     return False
 
 
 def wrap_with_exit_probe(command: str, baseline_text: str) -> tuple[str, bool]:
-    """PowerShell 环境下给命令追加一行退出码探针；其它 shell 原样返回。
+    """给命令追加退出码探针。PowerShell、cmd、bash 都能解析；认不出 shell 时原样返回。
 
-    探针输出格式：__FIXBUBBLE_RC__=<0 表示上一条命令成功，1 表示失败>/<$LASTEXITCODE>
+    探针输出格式：__FIXBUBBLE_RC__=<0 表示上一条命令成功，1 表示失败>/<退出码>
     """
-    if prompted_by_powershell(baseline_text):
+    shell = detect_shell(baseline_text)
+    if shell == "powershell" or prompted_by_powershell(baseline_text):
         return command + _EXIT_PROBE_SUFFIX, True
+    if shell == "cmd":
+        return (
+            command + " & if errorlevel 1 (echo __FIXBUBBLE_RC__=1/1) else (echo __FIXBUBBLE_RC__=0/0)",
+            True,
+        )
+    if shell == "bash":
+        return command + "; echo __FIXBUBBLE_RC__=$?/$?", True
     return command, False
 
 
@@ -241,11 +282,12 @@ def parse_exit_probe(text: str) -> tuple[bool | None, int | None]:
     if not matches:
         return None, None
     ok_flag, last_exit = matches[-1]
-    ok = ok_flag == "0"
     try:
         last_code = int(last_exit) if last_exit != "" else None
     except ValueError:
         last_code = None
-    if ok:
+    if last_code is not None:
+        return last_code == 0, last_code
+    if ok_flag == "0":
         return True, 0
-    return False, (last_code if last_code not in (None, 0) else 1)
+    return False, 1

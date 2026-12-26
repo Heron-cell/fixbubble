@@ -212,7 +212,13 @@ SAMPLES: list[Sample] = [
         None,
     ),
     # ---------------- Git
-    Sample("不是 git 仓库", "fatal: not a git repository (or any of the parent directories): .git", "git_not_repo", "git init"),
+    Sample(
+        "不是 git 仓库",
+        "fatal: not a git repository (or any of the parent directories): .git",
+        "git_not_repo",
+        "git init",
+        "confirm",
+    ),
     Sample(
         "git push 被拒",
         "! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'github.com:me/repo.git'\nhint: Updates were rejected because the remote contains work that you do not have locally.",
@@ -283,6 +289,36 @@ SAMPLES: list[Sample] = [
         None,
     ),
     Sample("段错误", "Segmentation fault (core dumped)", "segfault", None),
+    Sample(
+        "Python 找不到脚本",
+        "python: can't open file 'C:\\\\proj\\\\app.py': [Errno 2] No such file or directory",
+        "py_script_not_found",
+        None,
+    ),
+    Sample(
+        "pip 启动器损坏",
+        "Fatal error in launcher: Unable to create process using '\"C:\\\\Python\\\\python.exe\"  \"C:\\\\Python\\\\Scripts\\\\pip.exe\"'",
+        "pip_broken_launcher",
+        "python -m pip --version",
+    ),
+    Sample(
+        "python 商店占位",
+        "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings > Apps > Advanced app settings > App execution aliases.",
+        "py_store_stub",
+        "py --version",
+    ),
+    Sample(
+        "PowerShell 5 不支持 &&",
+        "At line:1 char:18\n+ python -m pip install x && python app.py\n+                  ~~\nThe token '&&' is not a valid statement separator in this version.",
+        "ps_legacy_ampersand",
+        None,
+    ),
+    Sample(
+        "npm 缺少脚本",
+        'npm ERR! Missing script: "build"',
+        "npm_missing_script",
+        "npm run",
+    ),
 ]
 
 

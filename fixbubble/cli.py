@@ -12,6 +12,7 @@ from pathlib import Path
 from . import __version__
 from .config import default_config_path, load_config
 from .models import RISK_LABELS, SOURCE_LABELS
+from .context import adapt_diagnosis
 from .rules import diagnose
 from .samples import selftest_summary
 from .winutil import is_admin, parse_hotkey
@@ -42,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _print_diagnosis(text: str, as_json: bool, config_path: str | None) -> int:
     cfg = load_config(config_path)
-    diag = diagnose(text, max_lines=cfg.capture_lines)
+    diag = adapt_diagnosis(diagnose(text, max_lines=cfg.capture_lines), text)
     if as_json:
         print(json.dumps(diag.to_dict(), ensure_ascii=False, indent=2))
         return 0 if diag.matched else 2
@@ -113,6 +114,9 @@ def _cmd_doctor(config_path: str | None) -> int:
             print(f"依赖 {module}: 可用")
         except Exception as exc:
             print(f"依赖 {module}: 不可用（{exc}）")
+    from .ocr import ocr_available
+
+    print(f"窗口 OCR: {'可用' if ocr_available() else '不可用（IDE/普通窗口将只能靠剪贴板兜底）'}")
     from .control import control_instance_pids, list_control_windows
 
     hwnds = list_control_windows()

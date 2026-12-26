@@ -1,6 +1,6 @@
 import unittest
 
-from fixbubble.rules import diagnose, last_meaningful_line, looks_like_error
+from fixbubble.rules import diagnose, is_prompt_line, last_meaningful_line, looks_like_error
 from fixbubble.samples import run_samples, selftest_summary
 
 
@@ -71,6 +71,35 @@ class RuleEdgeCases(unittest.TestCase):
         self.assertTrue(looks_like_error("Traceback (most recent call last):"))
         self.assertTrue(looks_like_error("bash: git: command not found"))
         self.assertFalse(looks_like_error("hello world this is normal output"))
+
+    def test_venv_and_conda_prompts_are_recognized(self):
+        for prompt in ("(.venv) PS C:\\proj>", "(base) PS C:\\Users\\Lenovo>", "PS C:\\proj>", "PS>"):
+            self.assertTrue(is_prompt_line(prompt), prompt)
+        text = "ModuleNotFoundError: No module named 'x'\n(.venv) PS C:\\proj>"
+        self.assertEqual(last_meaningful_line(text), "ModuleNotFoundError: No module named 'x'")
+
+    def test_stdlib_module_is_not_pip_installed(self):
+        for module in ("email", "_ctypes", "json"):
+            diag = diagnose(f"ModuleNotFoundError: No module named '{module}'")
+            self.assertEqual(diag.rule_id, "py_module_missing", module)
+            self.assertIsNone(diag.command, module)
+
+    def test_pkg_resources_maps_to_setuptools(self):
+        diag = diagnose("ModuleNotFoundError: No module named 'pkg_resources'")
+        self.assertEqual(diag.command, "python -m pip install setuptools")
+
+    def test_npm_enoent_without_package_json_does_not_init(self):
+        diag = diagnose("npm ERR! code ENOENT\nnpm ERR! syscall open\nnpm ERR! path C:\\tmp\\foo.txt")
+        self.assertNotEqual(diag.command, "npm init -y")
+
+    def test_unrelated_connect_error_is_not_docker(self):
+        diag = diagnose("error during connect: Get https://example.com: dial tcp")
+        self.assertNotEqual(diag.rule_id, "docker_daemon_down")
+
+    def test_git_init_requires_confirm(self):
+        diag = diagnose("fatal: not a git repository (or any of the parent directories): .git")
+        self.assertEqual(diag.command, "git init")
+        self.assertEqual(diag.risk, "confirm")
 
 
 if __name__ == "__main__":

@@ -139,6 +139,7 @@ user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetClassNameW.restype = ctypes.c_int
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_VK_R = 0x52
 _ERROR_ALREADY_EXISTS = 183
 INSTANCE_MUTEX_NAME = "Local\\FixBubble.SingleInstance"
 
@@ -265,6 +266,7 @@ class ControlThread:
         self._hwnd = 0
         self._hook = None
         self._key_active = False
+        self._retry_active = False
         self._ready = threading.Event()
         self._stopped = threading.Event()
 
@@ -285,9 +287,10 @@ class ControlThread:
             user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
         self._stopped.wait(2.0)
 
-    def set_key_active(self, active: bool) -> None:
-        """气泡显示时激活 Enter/Esc 拦截，隐藏时关闭。"""
+    def set_key_active(self, active: bool, retry: bool = False) -> None:
+        """气泡显示时激活 Enter/Esc 拦截，隐藏时关闭；retry=True 时额外拦截 R（旧报错气泡的重试键）。"""
         self._key_active = bool(active)
+        self._retry_active = bool(active and retry)
 
     @property
     def hwnd(self) -> int:
@@ -438,9 +441,15 @@ class ControlThread:
             if n_code == _HC_ACTION and self._key_active:
                 kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 vk = int(kb.vkCode)
-                if vk in (VK_RETURN, VK_ESCAPE) and not _modifiers_down():
+                hit_key = vk in (VK_RETURN, VK_ESCAPE) or (vk == _VK_R and self._retry_active)
+                if hit_key and not _modifiers_down():
                     if wparam in (_WM_KEYDOWN, _WM_SYSKEYDOWN):
-                        self._on_key("enter" if vk == VK_RETURN else "escape")
+                        if vk == VK_RETURN:
+                            self._on_key("enter")
+                        elif vk == VK_ESCAPE:
+                            self._on_key("escape")
+                        else:
+                            self._on_key("retry")
                     # 按下和抬起都吞掉，避免按键漏进终端
                     return 1
         except Exception:

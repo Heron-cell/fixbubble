@@ -76,6 +76,11 @@ def last_meaningful_line(text: str) -> str:
     return ""
 
 
+def is_prompt_line(line: str) -> bool:
+    """该行是否是 shell 提示符（如 PS C:\\...>、C:\\...>、user@host:$ 等）。"""
+    return bool(_PROMPT_LINE_RE.match((line or "").strip()))
+
+
 # ---------------------------------------------------------------------------
 # 模块名 → PyPI 包名映射（只收录常见、确定无误的对应关系）
 # ---------------------------------------------------------------------------

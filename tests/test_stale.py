@@ -1,12 +1,21 @@
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
 from fixbubble.models import Diagnosis
+from fixbubble.rules import is_prompt_line
 from fixbubble.stale import (
+    HandledStore,
     check_stale,
+    diagnosis_from_record,
     error_in_lines,
     find_overlap,
+    handled_store_path,
+    is_echo_line,
     make_handled,
     snapshot_lines,
+    strip_noise_lines,
 )
 
 OLD_LINES = [
@@ -190,6 +199,206 @@ class CheckStaleTests(unittest.TestCase):
         record.error_line = ""
         self.assertTrue(error_in_lines(record, ["A", "B", "ModuleNotFoundError: No module named 'qrcode'"]))
         self.assertFalse(error_in_lines(record, ["A", "B", "C"]))
+
+
+class NoiseLineTests(unittest.TestCase):
+    def test_is_prompt_line(self):
+        self.assertTrue(is_prompt_line("PS C:\\Users\\Lenovo\\proj>"))
+        self.assertTrue(is_prompt_line("C:\\Users\\Lenovo\\proj>"))
+        self.assertTrue(is_prompt_line("user@host:~$"))
+        self.assertFalse(is_prompt_line("PS C:\\proj> python -m pip install qrcode"))
+        self.assertFalse(is_prompt_line("ModuleNotFoundError: No module named 'qrcode'"))
+
+    def test_echo_line_matching(self):
+        cmd = "python -m pip install qrcode"
+        self.assertTrue(is_echo_line("PS C:\\proj> python -m pip install qrcode", cmd))
+        self.assertTrue(is_echo_line(cmd, cmd))
+        self.assertFalse(is_echo_line("PS C:\\proj> echo other", cmd))
+        self.assertFalse(is_echo_line("Successfully installed qrcode-8.3.1", cmd))
+        self.assertFalse(is_echo_line("anything", ""))
+
+    def test_strip_noise_lines(self):
+        appended = "\n".join(
+            [
+                "PS C:\\error_project> python -m pip install qrcode",
+                "Collecting qrcode",
+                "Successfully installed qrcode-8.3.1",
+                "PS C:\\error_project>",
+            ]
+        )
+        cleaned = strip_noise_lines(appended, "python -m pip install qrcode")
+        self.assertEqual(cleaned, "Collecting qrcode\nSuccessfully installed qrcode-8.3.1")
+        self.assertNotIn("error_project", cleaned)
+
+    def test_strip_noise_keeps_real_error(self):
+        appended = "\n".join(
+            [
+                "PS C:\\proj> python -m pip install nope-nope",
+                "ERROR: Could not find a version that satisfies the requirement nope-nope",
+                "PS C:\\proj>",
+            ]
+        )
+        cleaned = strip_noise_lines(appended, "python -m pip install nope-nope")
+        self.assertEqual(cleaned, "ERROR: Could not find a version that satisfies the requirement nope-nope")
+        from fixbubble.rules import looks_like_error
+
+        self.assertTrue(looks_like_error(cleaned))
+        # 噪声里带 error 字样但清理后没有真正输出时，不应被当成新报错
+        noisy_only = "PS C:\\error_logs> python -m pip install qrcode\nPS C:\\error_logs>"
+        self.assertEqual(strip_noise_lines(noisy_only, "python -m pip install qrcode"), "")
+
+
+class RetryDiagnosisTests(unittest.TestCase):
+    def test_safe_rule_record_restored_as_safe(self):
+        record = make_handled(100, "\n".join(OLD_LINES), "python -m pip install qrcode", _diag())
+        diag = diagnosis_from_record(record)
+        self.assertTrue(diag.matched)
+        self.assertEqual(diag.command, "python -m pip install qrcode")
+        self.assertEqual(diag.risk, "safe")
+        self.assertEqual(diag.source, "rule")
+        self.assertEqual(diag.rule_id, "py_module_missing")
+        self.assertEqual(diag.title, "缺少 Python 模块 qrcode")
+        self.assertEqual(diag.summary, _diag().summary)
+
+    def test_confirm_risk_is_preserved(self):
+        record = make_handled(100, "\n".join(OLD_LINES), "python -m pip install qrcode --force-reinstall", _diag())
+        record.risk = "confirm"
+        self.assertEqual(diagnosis_from_record(record).risk, "confirm")
+
+    def test_ai_record_never_restored_as_safe(self):
+        diag = Diagnosis(matched=True, source="ai", title="AI 建议", summary="s", command="echo fixbubble_ai_ok", risk="safe", error_line="RuntimeError: x")
+        record = make_handled(100, "A\nB\nRuntimeError: x\nPS C:\\>", "echo fixbubble_ai_ok", diag)
+        restored = diagnosis_from_record(record)
+        self.assertEqual(restored.source, "ai")
+        self.assertEqual(restored.risk, "confirm")
+
+    def test_dangerous_command_still_blocked_or_confirm(self):
+        diag = _diag()
+        record = make_handled(100, "A\nB\nPS C:\\>", "Remove-Item -Recurse -Force C:\\", diag)
+        record.risk = "safe"
+        self.assertIn(diagnosis_from_record(record).risk, ("confirm", "blocked"))
+
+
+class HandledStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "sub" / "handled.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _rec(self, hwnd=100, command="cmd-a", line="ModuleNotFoundError: No module named 'a'", ts=1.0, risk="safe", source="rule"):
+        diag = Diagnosis(
+            matched=True,
+            source=source,
+            rule_id="py_module_missing",
+            title="缺少模块 a",
+            summary="summary",
+            command=command,
+            risk=risk,
+            confidence=0.9,
+            error_line=line,
+            matched_text=line,
+        )
+        return make_handled(hwnd, f"Trace\n{line}\nPS C:\\>", command, diag, ts=ts)
+
+    def test_add_order_and_dedup(self):
+        store = HandledStore(self.path)
+        a = self._rec(ts=1.0)
+        b = self._rec(command="cmd-b", line="ModuleNotFoundError: No module named 'b'", ts=2.0)
+        store.add(a)
+        store.add(a)  # 相同命令+相同快照不重复
+        store.add(b)
+        recs = store.for_hwnd(100)
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0].command, "cmd-b")
+        self.assertEqual(recs[1].command, "cmd-a")
+        self.assertEqual(len(store), 2)
+
+    def test_per_hwnd_limit_keeps_newest(self):
+        store = HandledStore(self.path, per_hwnd=3)
+        for i in range(5):
+            store.add(self._rec(command=f"cmd-{i}", line=f"ModuleNotFoundError: No module named 'm{i}'", ts=float(i)))
+        recs = store.for_hwnd(100)
+        self.assertEqual([r.command for r in recs], ["cmd-4", "cmd-3", "cmd-2"])
+
+    def test_max_windows_drops_oldest_window(self):
+        store = HandledStore(self.path, max_windows=2)
+        store.add(self._rec(hwnd=1, ts=1.0))
+        store.add(self._rec(hwnd=2, ts=2.0))
+        store.add(self._rec(hwnd=3, ts=3.0))
+        self.assertEqual(store.for_hwnd(1), [])
+        self.assertEqual(len(store.for_hwnd(2)), 1)
+        self.assertEqual(len(store.for_hwnd(3)), 1)
+
+    def test_save_and_load_roundtrip(self):
+        store = HandledStore(self.path)
+        rec = self._rec(ts=123.5, risk="confirm")
+        store.add(rec)
+        self.assertTrue(store.save())
+        self.assertTrue(self.path.exists())
+        other = HandledStore(self.path)
+        self.assertEqual(other.load(), 1)
+        got = other.for_hwnd(100)[0]
+        self.assertEqual(got.command, rec.command)
+        self.assertEqual(got.lines, rec.lines)
+        self.assertEqual(got.risk, "confirm")
+        self.assertEqual(got.title, rec.title)
+        self.assertEqual(got.summary, rec.summary)
+        self.assertEqual(got.ts, 123.5)
+        new_text = "Trace\nModuleNotFoundError: No module named 'a'\nPS C:\\>\npython -m pip install a\nPS C:\\>"
+        self.assertTrue(check_stale(got, new_text).is_stale)
+
+    def test_load_missing_or_corrupt_returns_zero(self):
+        store = HandledStore(self.path)
+        self.assertEqual(store.load(), 0)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text("{not json", encoding="utf-8")
+        self.assertEqual(store.load(), 0)
+        self.path.write_text('{"version": 999, "records": []}', encoding="utf-8")
+        self.assertEqual(store.load(), 0)
+
+    def test_load_skips_invalid_records(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        import json
+
+        payload = {
+            "version": 1,
+            "records": [
+                {"hwnd": 0, "lines": ["x"], "command": "c"},
+                {"hwnd": 10, "lines": [], "command": "c"},
+                {"hwnd": "bad", "lines": ["x"], "command": "c"},
+                "garbage",
+                {"hwnd": 11, "lines": ["Trace", "Err"], "command": "echo ok", "error_line": "Err", "ts": 5},
+            ],
+        }
+        self.path.write_text(json.dumps(payload), encoding="utf-8")
+        store = HandledStore(self.path)
+        self.assertEqual(store.load(), 1)
+        self.assertEqual(store.for_hwnd(11)[0].command, "echo ok")
+
+    def test_remove(self):
+        store = HandledStore(self.path)
+        a = self._rec(ts=1.0)
+        b = self._rec(command="cmd-b", line="ModuleNotFoundError: No module named 'b'", ts=2.0)
+        store.add(a)
+        store.add(b)
+        store.remove(a)
+        self.assertEqual([r.command for r in store.for_hwnd(100)], ["cmd-b"])
+        store.remove(b)
+        self.assertEqual(store.for_hwnd(100), [])
+        self.assertEqual(len(store), 0)
+
+    def test_handled_store_path_env_override(self):
+        old = os.environ.get("FIXBUBBLE_HANDLED_FILE")
+        try:
+            os.environ["FIXBUBBLE_HANDLED_FILE"] = str(self.path)
+            self.assertEqual(handled_store_path(), self.path)
+        finally:
+            if old is None:
+                os.environ.pop("FIXBUBBLE_HANDLED_FILE", None)
+            else:
+                os.environ["FIXBUBBLE_HANDLED_FILE"] = old
 
 
 if __name__ == "__main__":
